@@ -39,8 +39,12 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 import portwatch_log  # noqa: E402
-LINUX_ENV_PATH = REPO_ROOT / "linux.env"
 USER_ENV_PATH = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "vodka-linux-amd/linux.env"
+# A read-only install (a Nix store path, a system package) keeps settings in
+# the user's config folder, which run-linux.sh also reads, and has no
+# source tree to build or desktop entry to write.
+READ_ONLY_INSTALL = not os.access(REPO_ROOT, os.W_OK)
+LINUX_ENV_PATH = USER_ENV_PATH if READ_ONLY_INSTALL else REPO_ROOT / "linux.env"
 RESOLUTIONS = (REPO_ROOT / "scripts/lib/resolutions.txt").read_text().split()
 DEFAULT_DATA_DIR = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "vodka-linux-amd/data"
 DEFAULT_CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "vodka-linux-amd"
@@ -325,6 +329,7 @@ def save_env_file(path: Path, updates: dict[str, str]) -> None:
     for k, v in updates.items():
         if k not in seen:
             out.append(f"{k}={shlex.quote(v)}")
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(out) + "\n", encoding="utf-8")
 
 
@@ -756,7 +761,7 @@ class VodkaLauncherWindow(Adw.ApplicationWindow):
         build_btn.connect("clicked", self._on_build_engine)
         desk_btn = Gtk.Button(label="Install Desktop Shortcut")
         desk_btn.connect("clicked", self._on_install_desktop)
-        for b in (save_btn, build_btn, desk_btn):
+        for b in (save_btn,) if READ_ONLY_INSTALL else (save_btn, build_btn, desk_btn):
             row.append(b)
         box.append(row)
 

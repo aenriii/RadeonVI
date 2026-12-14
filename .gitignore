@@ -43,3 +43,7 @@ linux.env
 
 /local/
 __pycache__/
+
+# Nix build links
+/result
+/result-*

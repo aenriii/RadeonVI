@@ -1,0 +1,173 @@
+# RadeonVI for Linux + AMD: the engine with the release bundle's layout
+# (what scripts/package-engine.sh packs), the GTK4 launcher and commands for
+# the Linux scripts.
+#
+# The launch scripts run Proton's own Wine directly, as they do on any
+# distribution. On NixOS that needs programs.nix-ld (or steam-run) for
+# Proton's binaries, as Proton outside Steam always does there. GameMode,
+# MangoHud and pkexec come from the system PATH when installed.
+{
+  lib,
+  stdenvNoCC,
+  callPackage,
+  makeShellWrapper,
+  wrapGAppsHook4,
+  gobject-introspection,
+  copyDesktopItems,
+  makeDesktopItem,
+  icoutils,
+  python3,
+  gtk4,
+  libadwaita,
+  bash,
+  coreutils,
+  diffutils,
+  findutils,
+  gawk,
+  gnugrep,
+  gnused,
+  util-linux,
+  procps,
+  pciutils,
+  vulkan-tools,
+  xrandr,
+  curl,
+  xz,
+  zstd,
+  git,
+  engine,
+  version,
+}:
+let
+  fs = lib.fileset;
+  python = python3.withPackages (ps: [ ps.pygobject3 ]);
+  runtimePath = lib.makeBinPath [
+    bash
+    coreutils
+    diffutils
+    findutils
+    gawk
+    gnugrep
+    gnused
+    util-linux
+    procps
+    pciutils
+    vulkan-tools
+    xrandr
+    curl
+    xz
+    zstd
+    git
+    python
+  ];
+  # Downloaded runtimes (fsr/, xess/, SDL3.dll) cannot live beside vodka.exe
+  # in the store: default VODKA_RUNTIME_DIR to a folder of the user's.
+  runtimeDir = ''export VODKA_RUNTIME_DIR="''${VODKA_RUNTIME_DIR:-''${XDG_DATA_HOME:-$HOME/.local/share}/vodka-linux-amd/runtime}"'';
+in
+stdenvNoCC.mkDerivation (finalAttrs: {
+  pname = "radeonvi";
+  inherit version;
+
+  src = fs.toSource {
+    root = ../.;
+    fileset = fs.unions [
+      ../scripts/run-linux.sh
+      ../scripts/get-runtimes-linux.sh
+      ../scripts/auto-bench.py
+      ../scripts/ab-bench.py
+      ../scripts/verify-log.sh
+      ../scripts/portwatch_log.py
+      ../scripts/present_stats.py
+      ../scripts/fsr4-provision.py
+      ../scripts/lib
+      ../config
+      ../launcher/vodka_launcher.py
+      ../launcher/src-tauri/icons/icon.ico
+      ../docs/ultrawide-amd.md
+      ../linux.env.example
+      ../LICENSE
+      ../README-LINUX-AMD.md
+      ../CHANGELOG.md
+      ../crates/larp-gpu/d3d12ma/LICENSE.txt
+      ../crates/larp-gpu/d3d12ma/NOTICES.txt
+      ../crates/larp-ultrawide/CREDITS.txt
+    ];
+  };
+
+  strictDeps = true;
+  nativeBuildInputs = [
+    makeShellWrapper
+    wrapGAppsHook4
+    gobject-introspection
+    copyDesktopItems
+    icoutils
+  ];
+  buildInputs = [
+    gtk4
+    libadwaita
+    python # patchShebangs picks the Python with PyGObject
+    bash
+  ];
+
+  dontBuild = true;
+  dontWrapGApps = true;
+
+  installPhase = ''
+    runHook preInstall
+
+    share=$out/share/radeonvi
+    mkdir -p "$share" $out/bin
+    ln -s ${engine}/vodka.exe "$share/vodka.exe"
+    ln -s ${engine}/shader-replace "$share/shader-replace"
+
+    cp -r scripts config docs "$share/"
+    install -Dm755 launcher/vodka_launcher.py "$share/launcher/vodka_launcher.py"
+    install -m644 LICENSE README-LINUX-AMD.md CHANGELOG.md linux.env.example "$share/"
+    install -Dm644 crates/larp-gpu/d3d12ma/LICENSE.txt "$share/licenses/D3D12MA-LICENSE.txt"
+    install -m644 crates/larp-gpu/d3d12ma/NOTICES.txt "$share/licenses/D3D12MA-NOTICES.txt"
+    install -m644 crates/larp-ultrawide/CREDITS.txt "$share/licenses/VI-Ultrawide-CREDITS.txt"
+    chmod +x "$share"/scripts/*.sh "$share"/scripts/*.py
+
+    icotool -x -o . launcher/src-tauri/icons/icon.ico
+    for png in icon_*.png; do
+      size=$(sed -E 's/^icon_[0-9]+_([0-9]+)x[0-9]+x[0-9]+\.png$/\1/' <<<"$png")
+      install -Dm644 "$png" "$out/share/icons/hicolor/''${size}x''${size}/apps/radeonvi.png"
+    done
+
+    runHook postInstall
+  '';
+
+  # Shebangs are patched in fixupPhase, before this hook: wrap afterwards so
+  # the wrappers point at the patched scripts.
+  postFixup = ''
+    share=$out/share/radeonvi
+    common=(--prefix PATH : ${runtimePath} --run ${lib.escapeShellArg runtimeDir})
+    makeShellWrapper "$share/scripts/run-linux.sh" $out/bin/radeonvi "''${common[@]}"
+    makeShellWrapper "$share/scripts/get-runtimes-linux.sh" $out/bin/radeonvi-get-runtimes "''${common[@]}"
+    makeShellWrapper "$share/scripts/auto-bench.py" $out/bin/radeonvi-bench "''${common[@]}"
+    makeShellWrapper "$share/scripts/verify-log.sh" $out/bin/radeonvi-verify-log "''${common[@]}"
+    makeShellWrapper "$share/launcher/vodka_launcher.py" $out/bin/radeonvi-launcher \
+      "''${common[@]}" "''${gappsWrapperArgs[@]}"
+  '';
+
+  desktopItems = [
+    (makeDesktopItem {
+      name = "radeonvi";
+      desktopName = "RadeonVI";
+      comment = "Configure and launch RadeonVI on Linux with AMD Radeon graphics";
+      exec = "radeonvi-launcher";
+      icon = "radeonvi";
+      categories = [ "Game" ];
+    })
+  ];
+
+  passthru = { inherit engine; };
+
+  meta = {
+    description = "Linux + AMD Radeon fork of VODKA: engine, shader packs, launcher and scripts";
+    homepage = "https://github.com/Andbal23/RadeonVI";
+    license = lib.licenses.gpl3Plus;
+    mainProgram = "radeonvi";
+    platforms = [ "x86_64-linux" ];
+  };
+})

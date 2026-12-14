@@ -32,6 +32,43 @@ See the [comparison and test notes](docs/ultrawide-amd.md) for the upstream proj
 
 ---
 
+## Nix and NixOS
+
+The flake builds `vodka.exe` and both replacement shader packs from source. It uses clang-cl, lld-link, dxc and the MSVC CRT and Windows SDK from nixpkgs (`windows.sdk`). The flake accepts [Microsoft's license terms](https://visualstudio.microsoft.com/license-terms/mt644918/) for that SDK, the same terms `cargo-xwin` accepts in `linux/build.sh`. Review them before building.
+
+```bash
+nix run github:aenriii/radeonvi            # the GTK4 launcher
+nix run github:aenriii/radeonvi#run -- --check
+nix build github:aenriii/radeonvi#radeonvi-engine   # vodka.exe + shader-replace/ only
+```
+
+The package installs `radeonvi` (`scripts/run-linux.sh`), `radeonvi-launcher`, `radeonvi-get-runtimes`, `radeonvi-bench` and `radeonvi-verify-log`, plus a desktop entry. The store is read-only, so settings go in `~/.config/vodka-linux-amd/linux.env`. Downloaded runtimes (`fsr/`, `xess/`, `SDL3.dll`) go in `VODKA_RUNTIME_DIR`, which defaults to `~/.local/share/vodka-linux-amd/runtime`. Run `radeonvi-get-runtimes` to fetch FSR there.
+
+The launch runs GE-Proton's Wine directly, outside Steam, which on NixOS needs `programs.nix-ld`. The NixOS module turns it on:
+
+```nix
+{
+  inputs.radeonvi.url = "github:aenriii/radeonvi";
+  # in a NixOS configuration:
+  imports = [ inputs.radeonvi.nixosModules.default ];
+  programs.radeonvi = {
+    enable = true;          # package, nix-ld and GameMode
+    ntsync.enable = true;   # optional: ntsync module and /dev/ntsync access
+  };
+}
+```
+
+With Home Manager, `homeManagerModules.default` installs the package and can manage `linux.env`. A managed file is read-only, so the launcher's Save Paths no longer changes it:
+
+```nix
+programs.radeonvi = {
+  enable = true;
+  settings = { GAME_DIR = "/games/title"; LARP_RESOLUTION = "3440x1440"; LARP_HDR = true; };
+};
+```
+
+---
+
 ## Verified Live Benchmarks (Linux + AMD)
 
 Measured hands-free via `scripts/auto-bench.py` (static baseline + 20 s 360° camera spin, **live `LARP_PERF_OVERLAY=1` HUD**, **0 critical errors**, **0 untranslated shaders**, **0 quad-mask missing**):
