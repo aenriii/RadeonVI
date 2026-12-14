@@ -37,6 +37,14 @@
   git,
   engine,
   version,
+  d3dcompiler_47,
+  fidelityfx,
+  # Microsoft's d3dcompiler_47.dll (unfree, Windows SDK license): without it
+  # Wine's builtin compiler is used and host ray tracing turns off.
+  withD3DCompiler ? true,
+  # AMD FidelityFX SDK 2.4.0 DLLs (MIT) as fsr/: FSR upscaling and frame
+  # generation without running radeonvi-get-runtimes.
+  withFidelityFX ? true,
 }:
 let
   fs = lib.fileset;
@@ -60,8 +68,9 @@ let
     git
     python
   ];
-  # Downloaded runtimes (fsr/, xess/, SDL3.dll) cannot live beside vodka.exe
-  # in the store: default VODKA_RUNTIME_DIR to a folder of the user's.
+  # Runtimes the user adds (fsr/, xess/, SDL3.dll, d3dcompiler_47.dll) go in a
+  # folder of theirs; run-linux.sh falls back to the packaged ones beside
+  # vodka.exe.
   runtimeDir = ''export VODKA_RUNTIME_DIR="''${VODKA_RUNTIME_DIR:-''${XDG_DATA_HOME:-$HOME/.local/share}/vodka-linux-amd/runtime}"'';
 in
 stdenvNoCC.mkDerivation (finalAttrs: {
@@ -119,6 +128,8 @@ stdenvNoCC.mkDerivation (finalAttrs: {
     mkdir -p "$share" $out/bin
     ln -s ${engine}/vodka.exe "$share/vodka.exe"
     ln -s ${engine}/shader-replace "$share/shader-replace"
+    ${lib.optionalString withD3DCompiler ''ln -s ${d3dcompiler_47}/d3dcompiler_47.dll "$share/d3dcompiler_47.dll"''}
+    ${lib.optionalString withFidelityFX ''ln -s ${fidelityfx} "$share/fsr"''}
 
     cp -r scripts config docs "$share/"
     install -Dm755 launcher/vodka_launcher.py "$share/launcher/vodka_launcher.py"
@@ -161,7 +172,7 @@ stdenvNoCC.mkDerivation (finalAttrs: {
     })
   ];
 
-  passthru = { inherit engine; };
+  passthru = { inherit engine d3dcompiler_47 fidelityfx; };
 
   meta = {
     description = "Linux + AMD Radeon fork of VODKA: engine, shader packs, launcher and scripts";

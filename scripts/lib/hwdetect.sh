@@ -381,27 +381,44 @@ hw_find_proton() {
         fi
     done
 
-    local -A seen=()
-    local -a ge_list=() other_list=()
+    # Compatibility tools Steam is told about through the environment (NixOS
+    # programs.steam.extraCompatPackages): each entry is a tool folder itself
+    # or a folder of them.
+    local -a cands=()
     local tools cand real name
+    local -a extras=()
+    local extra
+    IFS=: read -r -a extras <<<"${STEAM_EXTRA_COMPAT_TOOLS_PATHS:-}"
+    for extra in "${extras[@]}"; do
+        [[ -n "$extra" ]] || continue
+        if [[ -x "$extra/files/bin/wine" ]]; then
+            cands+=("$extra")
+        else
+            roots+=("$extra")
+        fi
+    done
     for tools in "${roots[@]}"; do
         [[ -d "$tools" ]] || continue
-        for cand in "$tools"/*; do
-            [[ -x "$cand/files/bin/wine" ]] || continue
-            real="$(readlink -f "$cand" 2>/dev/null || printf '%s' "$cand")"
-            [[ -n "${seen[$real]:-}" ]] && continue
-            seen[$real]=1
-            name="$(_hw_proton_name "$cand")"
-            if [[ "$name" == GE-Proton* ]]; then
-                # Skip GE-Proton11 builds older than 11-16
-                if [[ "$name" =~ ^GE-Proton11-([0-9]+) ]] && (( BASH_REMATCH[1] < 16 )); then
-                    continue
-                fi
-                ge_list+=("$name"$'\t'"$cand")
-            else
-                other_list+=("$name"$'\t'"$cand")
+        cands+=("$tools"/*)
+    done
+
+    local -A seen=()
+    local -a ge_list=() other_list=()
+    for cand in "${cands[@]}"; do
+        [[ -x "$cand/files/bin/wine" ]] || continue
+        real="$(readlink -f "$cand" 2>/dev/null || printf '%s' "$cand")"
+        [[ -n "${seen[$real]:-}" ]] && continue
+        seen[$real]=1
+        name="$(_hw_proton_name "$cand")"
+        if [[ "$name" == GE-Proton* ]]; then
+            # Skip GE-Proton11 builds older than 11-16
+            if [[ "$name" =~ ^GE-Proton11-([0-9]+) ]] && (( BASH_REMATCH[1] < 16 )); then
+                continue
             fi
-        done
+            ge_list+=("$name"$'\t'"$cand")
+        else
+            other_list+=("$name"$'\t'"$cand")
+        fi
     done
 
     if [[ ${#ge_list[@]} -gt 0 ]]; then

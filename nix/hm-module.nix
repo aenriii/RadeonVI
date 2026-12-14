@@ -26,6 +26,32 @@ in
       description = "The RadeonVI package.";
     };
 
+    d3dcompiler.enable = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Ship Microsoft's d3dcompiler_47.dll (Windows SDK license terms) for
+        the launch to copy into the Wine prefix. Without it Wine's builtin
+        compiler is used and host ray tracing turns off.
+      '';
+    };
+
+    fidelityfx.enable = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Ship the AMD FidelityFX SDK 2.4.0 DLLs (MIT) as the fsr/ runtime, for
+        FSR upscaling and frame generation. An fsr/ folder in
+        VODKA_RUNTIME_DIR still takes precedence.
+      '';
+    };
+
+    finalPackage = lib.mkOption {
+      type = lib.types.package;
+      readOnly = true;
+      description = "The package with the runtime choices above applied.";
+    };
+
     settings = lib.mkOption {
       type =
         with lib.types;
@@ -55,7 +81,11 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    home.packages = [ cfg.package ];
+    programs.radeonvi.finalPackage = cfg.package.override {
+      withD3DCompiler = cfg.d3dcompiler.enable;
+      withFidelityFX = cfg.fidelityfx.enable;
+    };
+    home.packages = [ cfg.finalPackage ];
     xdg.configFile."vodka-linux-amd/linux.env" = lib.mkIf (cfg.settings != { }) {
       text = "# Managed by Home Manager (programs.radeonvi.settings).\n" + envFile;
     };

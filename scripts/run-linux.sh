@@ -460,15 +460,31 @@ export MESA_SHADER_CACHE_DIR="${MESA_SHADER_CACHE_DIR:-$cache_root/mesa-cache}"
 export VKD3D_SHADER_CACHE_PATH="${VKD3D_SHADER_CACHE_PATH:-$cache_root/vkd3d-cache}"
 
 runtime_dir="${VODKA_RUNTIME_DIR:-$root}"
-if [[ -z "${LARP_FSR_PATH:-}" && -d "$runtime_dir/fsr" ]]; then
-    export LARP_FSR_PATH="Z:${runtime_dir//\//\\}\\fsr"
+# The runtimes in VODKA_RUNTIME_DIR, else ones packaged beside vodka.exe (a
+# read-only install such as the Nix package can carry fsr/ and the shader
+# compiler there).
+runtime_file() {
+    local dir
+    for dir in "$runtime_dir" "$root"; do
+        if [[ -e "$dir/$1" ]]; then
+            printf '%s
+' "$dir/$1"
+            return 0
+        fi
+    done
+    return 1
+}
+if [[ -z "${LARP_FSR_PATH:-}" ]] && fsr_dir="$(runtime_file fsr)" && [[ -d "$fsr_dir" ]]; then
+    export LARP_FSR_PATH="Z:${fsr_dir//\//\\}"
 fi
-if [[ -z "${LARP_XESS_PATH:-}" && -d "$runtime_dir/xess" ]]; then
-    export LARP_XESS_PATH="Z:${runtime_dir//\//\\}\\xess"
+if [[ -z "${LARP_XESS_PATH:-}" ]] && xess_dir="$(runtime_file xess)" && [[ -d "$xess_dir" ]]; then
+    export LARP_XESS_PATH="Z:${xess_dir//\//\\}"
 fi
-if [[ -z "${LARP_SDL_PATH:-}" && -f "$runtime_dir/SDL3.dll" ]]; then
-    export LARP_SDL_PATH="Z:${runtime_dir//\//\\}"
+if [[ -z "${LARP_SDL_PATH:-}" ]] && sdl_dll="$(runtime_file SDL3.dll)" && [[ -f "$sdl_dll" ]]; then
+    sdl_dir="$(dirname "$sdl_dll")"
+    export LARP_SDL_PATH="Z:${sdl_dir//\//\\}"
 fi
+native_d3dc="$(runtime_file d3dcompiler_47.dll || true)"
 
 # AMD + Linux VODKA tuning (tier-independent defaults; tier defaults set by hw_apply_defaults)
 export LARP_AGILITY="${LARP_AGILITY:-0}"
@@ -575,7 +591,15 @@ gpu_perf_raise() {
         return 0
     fi
     local helper="" candidate
-    for candidate in /usr/lib/gamemode/gpuclockctl /usr/libexec/gpuclockctl /usr/lib/x86_64-linux-gnu/gamemode/gpuclockctl; do
+    # LARP_GPUCLOCKCTL, the distribution paths, then the libexec/ of the
+    # GameMode that gamemoderun belongs to (NixOS keeps it in the store; its
+    # polkit policy names that path).
+    local gamemode_prefix="" gamemoderun_bin
+    if gamemoderun_bin="$(command -v gamemoderun 2>/dev/null)"; then
+        gamemode_prefix="$(dirname "$(dirname "$(readlink -f "$gamemoderun_bin")")")"
+    fi
+    for candidate in ${LARP_GPUCLOCKCTL:+"$LARP_GPUCLOCKCTL"} /usr/lib/gamemode/gpuclockctl /usr/libexec/gpuclockctl \
+                     /usr/lib/x86_64-linux-gnu/gamemode/gpuclockctl ${gamemode_prefix:+"$gamemode_prefix/libexec/gpuclockctl"}; do
         if [[ -x "$candidate" ]]; then
             helper="$candidate"
             break
@@ -691,7 +715,13 @@ if [[ "$mode" == "check" ]]; then
     d3dc_hint="host ray tracing turns off ('a pass of ours does not compile'): install a native d3dcompiler_47 (README-LINUX-AMD.md, Troubleshooting)"
     case "$(dll_state "$sys32/d3dcompiler_47.dll")" in
         wine-builtin) check_line warn "d3dcompiler_47" "Wine builtin (vkd3d-shader): $d3dc_hint" ;;
-        missing) check_line warn "d3dcompiler_47" "none in the prefix (Wine's builtin will be used): $d3dc_hint" ;;
+        missing)
+            if [[ -n "$native_d3dc" ]] && ! dll_is_wine_builtin "$native_d3dc"; then
+                check_line info "d3dcompiler_47" "not in the prefix yet; the launch copies in $(tilde "$native_d3dc")"
+            else
+                check_line warn "d3dcompiler_47" "none in the prefix (Wine's builtin will be used): $d3dc_hint"
+            fi
+            ;;
         *) check_line ok "d3dcompiler_47" "native ($(stat -c %s "$sys32/d3dcompiler_47.dll" 2>/dev/null || echo '?') bytes)" ;;
     esac
 
@@ -722,9 +752,9 @@ if [[ "$mode" == "check" ]]; then
 
     # Runtime DLLs
     if [[ -n "${LARP_FSR_PATH:-}" ]]; then
-        check_line ok "FSR runtime" "LARP_FSR_PATH set"
+        check_line ok "FSR runtime" "LARP_FSR_PATH set${fsr_dir:+ ($(tilde "$fsr_dir"))}"
     else
-        check_line warn "FSR runtime" "no fsr/ folder in $(tilde "$runtime_dir") (VODKA_RUNTIME_DIR): FSR upscaling will not be there"
+        check_line warn "FSR runtime" "no fsr/ folder in $(tilde "$runtime_dir") (VODKA_RUNTIME_DIR) or $(tilde "$root"): FSR upscaling will not be there"
     fi
     if [[ "$check_failures" -gt 0 ]]; then
         echo "==> $check_failures problem(s), $check_warnings warning(s): fix the [FAIL] lines before launching."
@@ -781,10 +811,11 @@ for vkd_dll in libvkd3d-1.dll libvkd3d-shader-1.dll libvkd3d-utils-1.dll; do
         fi
     done
 done
-# If a native d3dcompiler_47.dll is placed in VODKA_RUNTIME_DIR, install it into
-# the prefix so host ray tracing stays enabled on fresh prefixes.
-if [[ -f "$runtime_dir/d3dcompiler_47.dll" ]] && ! dll_is_wine_builtin "$runtime_dir/d3dcompiler_47.dll"; then
-    sync_dll "$runtime_dir/d3dcompiler_47.dll" "$sys32/d3dcompiler_47.dll" "native runtime ($runtime_dir)"
+# If a native d3dcompiler_47.dll is placed in VODKA_RUNTIME_DIR (or packaged
+# beside vodka.exe), install it into the prefix so host ray tracing stays
+# enabled on fresh prefixes.
+if [[ -n "$native_d3dc" && -f "$native_d3dc" ]] && ! dll_is_wine_builtin "$native_d3dc"; then
+    sync_dll "$native_d3dc" "$sys32/d3dcompiler_47.dll" "native runtime ($(dirname "$native_d3dc"))"
 fi
 
 echo "==> Launching VODKA Linux+AMD ($LARP_RESOLUTION)"

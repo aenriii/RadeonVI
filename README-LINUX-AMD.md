@@ -34,7 +34,12 @@ See the [comparison and test notes](docs/ultrawide-amd.md) for the upstream proj
 
 ## Nix and NixOS
 
-The flake builds `vodka.exe` and both replacement shader packs from source. It uses clang-cl, lld-link, dxc and the MSVC CRT and Windows SDK from nixpkgs (`windows.sdk`). The flake accepts [Microsoft's license terms](https://visualstudio.microsoft.com/license-terms/mt644918/) for that SDK, the same terms `cargo-xwin` accepts in `linux/build.sh`. Review them before building.
+The flake builds `vodka.exe` and both replacement shader packs from source. It uses clang-cl, lld-link, dxc and the MSVC CRT and Windows SDK from nixpkgs (`windows.sdk`). The package also includes two pinned runtimes:
+
+- Microsoft's `d3dcompiler_47.dll`, from the same SDK cabinet and with the same SHA-256s as `linux/setup.sh --install-compiler`. Without it, host ray tracing turns off.
+- The AMD FidelityFX SDK 2.4.0 DLLs as `fsr/`, the files `get-runtimes-linux.sh` fetches.
+
+The flake accepts [Microsoft's license terms](https://visualstudio.microsoft.com/license-terms/mt644918/) for the SDK, the same terms `cargo-xwin` accepts in `linux/build.sh`. It also accepts the Windows SDK license terms for `d3dcompiler_47.dll`. Review both before building. To leave the runtimes out, override the package with `withD3DCompiler = false` or `withFidelityFX = false`, or set the module options `d3dcompiler.enable` and `fidelityfx.enable`.
 
 ```bash
 nix run github:Andbal23/RadeonVI            # the GTK4 launcher
@@ -42,7 +47,9 @@ nix run github:Andbal23/RadeonVI#run -- --check
 nix build github:Andbal23/RadeonVI#radeonvi-engine   # vodka.exe + shader-replace/ only
 ```
 
-The package installs `radeonvi` (`scripts/run-linux.sh`), `radeonvi-launcher`, `radeonvi-get-runtimes`, `radeonvi-bench` and `radeonvi-verify-log`, plus a desktop entry. The store is read-only, so settings go in `~/.config/vodka-linux-amd/linux.env`. Downloaded runtimes (`fsr/`, `xess/`, `SDL3.dll`) go in `VODKA_RUNTIME_DIR`, which defaults to `~/.local/share/vodka-linux-amd/runtime`. Run `radeonvi-get-runtimes` to fetch FSR there.
+The package installs `radeonvi` (`scripts/run-linux.sh`), `radeonvi-launcher`, `radeonvi-get-runtimes`, `radeonvi-bench` and `radeonvi-verify-log`, plus a desktop entry. The store is read-only, so settings go in `~/.config/vodka-linux-amd/linux.env`. Runtimes you add (`fsr/`, `xess/`, `SDL3.dll`, `d3dcompiler_47.dll`) go in `VODKA_RUNTIME_DIR`, which defaults to `~/.local/share/vodka-linux-amd/runtime`. They take precedence over the packaged ones.
+
+Proton is found in the usual Steam folders and in `STEAM_EXTRA_COMPAT_TOOLS_PATHS`. That covers GE-Proton installed through `programs.steam.extraCompatPackages = [ pkgs.proton-ge-bin ]`. GameMode's `gpuclockctl` is found beside `gamemoderun`, so the card's top power state also works on NixOS for members of the `gamemode` group.
 
 The launch runs GE-Proton's Wine directly, outside Steam, which on NixOS needs `programs.nix-ld`. The NixOS module turns it on:
 
@@ -53,6 +60,8 @@ The launch runs GE-Proton's Wine directly, outside Steam, which on NixOS needs `
   imports = [ inputs.radeonvi.nixosModules.default ];
   programs.radeonvi = {
     enable = true;          # package, nix-ld and GameMode
+    # d3dcompiler.enable = false;  # leave out d3dcompiler_47.dll
+    # fidelityfx.enable = false;   # leave out the FSR DLLs
     ntsync.enable = true;   # optional: ntsync module and /dev/ntsync access
   };
 }

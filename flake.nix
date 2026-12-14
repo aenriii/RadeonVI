@@ -22,7 +22,8 @@
       # vodka.exe links against the MSVC CRT and Windows SDK (nixpkgs'
       # windows.sdk). The maintainer has accepted Microsoft's license terms
       # for it (https://visualstudio.microsoft.com/license-terms/mt644918/),
-      # the same terms cargo-xwin accepts in linux/build.sh.
+      # the same terms cargo-xwin accepts in linux/build.sh, and the Windows
+      # SDK license terms for d3dcompiler_47.dll.
       nixpkgsConfig = {
         microsoftVisualStudioLicenseAccepted = true;
         allowUnfreePredicate =
@@ -30,12 +31,21 @@
           builtins.elem (lib.getName pkg) [
             "win-sdk"
             "xwin-fetch-msvc"
+            "d3dcompiler_47"
           ];
       };
 
+      # The newest "## RadeonVI X.Y.Z" heading of CHANGELOG.md.
       version =
         let
-          base = "0.7.5";
+          heading = lib.findFirst (lib.hasPrefix "## RadeonVI ") null (
+            lib.splitString "\n" (builtins.readFile ./CHANGELOG.md)
+          );
+          base =
+            if heading == null then
+              "0"
+            else
+              builtins.head (builtins.match "## RadeonVI ([0-9][0-9.]*).*" heading);
         in
         if self ? shortRev then "${base}-${self.shortRev}" else "${base}-dirty";
       buildId = "${self.shortRev or self.dirtyShortRev or "nix"}-rdna2-nix";
@@ -54,9 +64,13 @@
               rustc = rustToolchain;
             };
           };
+        radeonvi-d3dcompiler = final.callPackage ./nix/d3dcompiler.nix { };
+        radeonvi-fidelityfx = final.callPackage ./nix/fidelityfx.nix { };
         radeonvi = final.callPackage ./nix/package.nix {
           inherit version;
           engine = final.radeonvi-engine;
+          d3dcompiler_47 = final.radeonvi-d3dcompiler;
+          fidelityfx = final.radeonvi-fidelityfx;
         };
       };
 
@@ -74,7 +88,12 @@
 
       packages.${system} = {
         default = pkgs.radeonvi;
-        inherit (pkgs) radeonvi radeonvi-engine;
+        inherit (pkgs)
+          radeonvi
+          radeonvi-engine
+          radeonvi-d3dcompiler
+          radeonvi-fidelityfx
+          ;
       };
 
       apps.${system} = {
