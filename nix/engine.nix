@@ -11,7 +11,8 @@
   directx-shader-compiler,
   windows,
   version,
-  buildId,
+  # Embedded as BUILD_ID. Default: the hash of the engine's sources.
+  buildId ? null,
 }:
 let
   target = "x86_64-pc-windows-msvc";
@@ -50,7 +51,11 @@ stdenv.mkDerivation (finalAttrs: {
   ];
 
   env = {
-    VODKA_BUILD_ID = buildId;
+    VODKA_BUILD_ID =
+      if buildId != null then
+        buildId
+      else
+        "src-${builtins.substring 0 12 (builtins.baseNameOf finalAttrs.src)}-rdna2-nix";
     DXC = lib.getExe' directx-shader-compiler "dxc";
     # rust-toolchain.toml pins a channel; the toolchain from the flake is
     # already that channel, so keep rustup shims (if any) out of the way.

@@ -35,8 +35,10 @@
           ];
       };
 
-      # The newest "## RadeonVI X.Y.Z" heading of CHANGELOG.md.
-      version =
+      # The newest "## RadeonVI X.Y.Z" heading of CHANGELOG.md; the package
+      # adds the commit. The engine keeps the bare version and takes its build
+      # id from its own sources, so a commit that leaves them alone reuses it.
+      baseVersion =
         let
           heading = lib.findFirst (lib.hasPrefix "## RadeonVI ") null (
             lib.splitString "\n" (builtins.readFile ./CHANGELOG.md)
@@ -47,8 +49,8 @@
             else
               builtins.head (builtins.match "## RadeonVI ([0-9][0-9.]*).*" heading);
         in
-        if self ? shortRev then "${base}-${self.shortRev}" else "${base}-dirty";
-      buildId = "${self.shortRev or self.dirtyShortRev or "nix"}-rdna2-nix";
+        base;
+      version = "${baseVersion}-${self.shortRev or "dirty"}";
 
       overlay = final: prev: {
         radeonvi-engine =
@@ -58,7 +60,8 @@
                 ./rust-toolchain.toml;
           in
           final.callPackage ./nix/engine.nix {
-            inherit rustToolchain version buildId;
+            inherit rustToolchain;
+            version = baseVersion;
             rustPlatform = final.makeRustPlatform {
               cargo = rustToolchain;
               rustc = rustToolchain;
