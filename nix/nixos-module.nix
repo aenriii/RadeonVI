@@ -42,6 +42,37 @@ in
       '';
     };
 
+    environment = lib.mkOption {
+      type =
+        with lib.types;
+        attrsOf (oneOf [
+          str
+          int
+        ]);
+      default = { };
+      example = {
+        LARP_HDR = "0";
+        LARP_ANISO_MIN = 8;
+      };
+      description = ''
+        Defaults for the launch environment (see linux.env.example), baked
+        into the package's commands. The environment and linux.env still
+        take precedence.
+      '';
+    };
+
+    gpuPerf = {
+      enable = lib.mkEnableOption ''
+        write access to amdgpu's power_dpm_force_performance_level for a
+        group, so the launch can hold the card at its top power state for the
+        run without GameMode's helper or pkexec'';
+      group = lib.mkOption {
+        type = lib.types.str;
+        default = "video";
+        description = "The group that may set the AMD card's performance level.";
+      };
+    };
+
     finalPackage = lib.mkOption {
       type = lib.types.package;
       readOnly = true;
@@ -80,10 +111,17 @@ in
         programs.radeonvi.finalPackage = cfg.package.override {
           withD3DCompiler = cfg.d3dcompiler.enable;
           withFidelityFX = cfg.fidelityfx.enable;
+          extraEnv = cfg.environment;
         };
       }
       (lib.mkIf cfg.nix-ld.enable { programs.nix-ld.enable = lib.mkDefault true; })
       (lib.mkIf cfg.gamemode.enable { programs.gamemode.enable = lib.mkDefault true; })
+      (lib.mkIf cfg.gpuPerf.enable {
+        # the file appears once amdgpu has bound the card, with its drm node
+        services.udev.extraRules = ''
+          ACTION=="add|change", SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DRIVERS=="amdgpu", RUN+="${pkgs.coreutils}/bin/chgrp ${cfg.gpuPerf.group} /sys%p/device/power_dpm_force_performance_level", RUN+="${pkgs.coreutils}/bin/chmod g+w /sys%p/device/power_dpm_force_performance_level"
+        '';
+      })
       (lib.mkIf cfg.ntsync.enable {
         boot.kernelModules = [ "ntsync" ];
         services.udev.extraRules = ''

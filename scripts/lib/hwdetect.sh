@@ -440,3 +440,39 @@ hw_find_proton() {
     fi
     return 1
 }
+
+# The size of the display the game opens on, WxH: the primary output's
+# current mode, else the first connected output's, from xrandr (Xwayland's
+# outputs under Wayland). Prints nothing when there is no xrandr or display.
+hw_display_size() {
+    local xrandr_bin="${1:-}"
+    [[ -n "$xrandr_bin" && -x "$xrandr_bin" ]] || xrandr_bin="$(command -v xrandr 2>/dev/null || true)"
+    [[ -n "$xrandr_bin" ]] || return 1
+    "$xrandr_bin" --current 2>/dev/null | awk '
+        $2 == "connected" {
+            for (i = 3; i <= NF; i++) {
+                if ($i ~ /^[0-9]+x[0-9]+\+/) {
+                    split($i, g, "+")
+                    if ($3 == "primary") { primary = g[1] } else if (first == "") { first = g[1] }
+                    break
+                }
+            }
+        }
+        END { size = primary != "" ? primary : first; if (size == "") exit 1; print size }'
+}
+
+# The output size to use instead of a tier default ($2) larger than the
+# display ($1): the largest supported size ($3, one WxH a line) that fits the
+# display. Prints $2 when it already fits, and nothing when no size fits.
+hw_fit_resolution() {
+    local display="$1" want="$2" sizes="$3"
+    local dw="${display%x*}" dh="${display#*x}" ww="${want%x*}" wh="${want#*x}"
+    [[ "$dw$dh$ww$wh" =~ ^[0-9]+$ ]] || return 1
+    if (( ww <= dw && wh <= dh )); then
+        printf '%s\n' "$want"
+        return 0
+    fi
+    awk -F x -v dw="$dw" -v dh="$dh" '
+        $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $1 <= dw && $2 <= dh && $1 * $2 > best { best = $1 * $2; size = $0 }
+        END { if (size == "") exit 1; print size }' "$sizes"
+}

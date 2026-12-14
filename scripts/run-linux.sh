@@ -136,7 +136,17 @@ if [[ "${res_mode,,}" == auto ]]; then
     unset LARP_RESOLUTION
     res_mode=""
 fi
+res_from_tier=0
+[[ -z "$res_mode" && -z "${LARP_RESOLUTION:-}" ]] && res_from_tier=1
 hw_apply_defaults
+# A tier default larger than the display only costs GPU time: use the largest
+# supported size that fits the display instead (an explicit size is kept).
+res_display=""
+if (( res_from_tier == 1 )) && res_display="$(hw_display_size "${PROTON_DIR:+$PROTON_DIR/files/bin/xrandr}")"; then
+    if res_fit="$(hw_fit_resolution "$res_display" "$LARP_RESOLUTION" "$root/scripts/lib/resolutions.txt")"; then
+        LARP_RESOLUTION="$res_fit"
+    fi
+fi
 
 # Tier defaults can be plain shell variables when the value came from linux.env.
 # Always export the final choice, including the handheld tier.
@@ -148,7 +158,7 @@ if [[ ! "$LARP_RESOLUTION" =~ ^[0-9]+x[0-9]+$ ]] ||
     exit 2
 fi
 if [[ "$mode" == "check" ]]; then
-    check_line ok "Output" "$LARP_RESOLUTION"
+    check_line ok "Output" "$LARP_RESOLUTION${res_display:+ (display $res_display)}"
 fi
 
 # Locate vodka.exe (dist layout beside script, or cargo target)
@@ -556,9 +566,11 @@ fi
 # ---- AMD GPU performance level for the run (LARP_GPU_PERF=0 leaves the driver default) ----
 # With the driver's default ("auto") the card's clock follows the load, and a
 # frame-paced load lets it settle well below its top state: lower and less
-# even frame rates. GameMode's helper may set the level without a password
-# for members of the "gamemode" group; the level goes back to "auto" when the
-# run ends, however it ends.
+# even frame rates. The level is written directly when the user may (a udev
+# rule giving a group write access, as the Nix module's gpuPerf option sets
+# up), else through GameMode's helper, which sets it without a password for
+# members of the "gamemode" group. It goes back to "auto" when the run ends,
+# however it ends.
 gpu_perf_note=""
 gpu_perf_raise() {
     if [[ "${LARP_GPU_PERF:-auto}" =~ ^(0|off|no|false)$ ]]; then
@@ -591,29 +603,42 @@ gpu_perf_raise() {
         return 0
     fi
     local helper="" candidate
-    # LARP_GPUCLOCKCTL, the distribution paths, then the libexec/ of the
-    # GameMode that gamemoderun belongs to (NixOS keeps it in the store; its
-    # polkit policy names that path).
-    local gamemode_prefix="" gamemoderun_bin
-    if gamemoderun_bin="$(command -v gamemoderun 2>/dev/null)"; then
-        gamemode_prefix="$(dirname "$(dirname "$(readlink -f "$gamemoderun_bin")")")"
-    fi
-    for candidate in ${LARP_GPUCLOCKCTL:+"$LARP_GPUCLOCKCTL"} /usr/lib/gamemode/gpuclockctl /usr/libexec/gpuclockctl \
-                     /usr/lib/x86_64-linux-gnu/gamemode/gpuclockctl ${gamemode_prefix:+"$gamemode_prefix/libexec/gpuclockctl"}; do
-        if [[ -x "$candidate" ]]; then
-            helper="$candidate"
-            break
+    if [[ -w "$level_file" ]]; then
+        # Writable by this user: no helper, no polkit.
+        helper=direct
+    else
+        # LARP_GPUCLOCKCTL, the distribution paths, then the libexec/ of the
+        # GameMode that gamemoderun belongs to (NixOS keeps it in the store;
+        # its polkit policy names that path).
+        local gamemode_prefix="" gamemoderun_bin
+        if gamemoderun_bin="$(command -v gamemoderun 2>/dev/null)"; then
+            gamemode_prefix="$(dirname "$(dirname "$(readlink -f "$gamemoderun_bin")")")"
         fi
-    done
-    if [[ -z "$helper" ]] || ! command -v pkexec >/dev/null 2>&1 || [[ " $(id -nG) " != *" gamemode "* ]]; then
-        gpu_perf_note="performance level 'auto' (tip: install GameMode and join the 'gamemode' group to hold the card's top power state while playing)"
-        return 0
+        for candidate in ${LARP_GPUCLOCKCTL:+"$LARP_GPUCLOCKCTL"} /usr/lib/gamemode/gpuclockctl /usr/libexec/gpuclockctl \
+                         /usr/lib/x86_64-linux-gnu/gamemode/gpuclockctl ${gamemode_prefix:+"$gamemode_prefix/libexec/gpuclockctl"}; do
+            if [[ -x "$candidate" ]]; then
+                helper="$candidate"
+                break
+            fi
+        done
+        if [[ -z "$helper" ]] || ! command -v pkexec >/dev/null 2>&1 || [[ " $(id -nG) " != *" gamemode "* ]]; then
+            gpu_perf_note="performance level 'auto' (tip: install GameMode and join the 'gamemode' group, or make $level_file writable for your user, to hold the card's top power state while playing)"
+            return 0
+        fi
     fi
     if [[ "$level" != "high" ]]; then
-        timeout 10 pkexec "$helper" "$card" set high </dev/null >/dev/null 2>&1 || true
+        if [[ "$helper" == direct ]]; then
+            printf 'high\n' > "$level_file" 2>/dev/null || true
+        else
+            timeout 10 pkexec "$helper" "$card" set high </dev/null >/dev/null 2>&1 || true
+        fi
     fi
     if [[ "$(<"$level_file")" != "high" ]]; then
-        gpu_perf_note="performance level 'auto' (GameMode's helper could not raise it)"
+        if [[ "$helper" == direct ]]; then
+            gpu_perf_note="performance level 'auto' (writing $level_file did not raise it)"
+        else
+            gpu_perf_note="performance level 'auto' (GameMode's helper could not raise it)"
+        fi
         return 0
     fi
     : > "$marker" 2>/dev/null || true
@@ -623,9 +648,13 @@ gpu_perf_raise() {
     local run_pid=$$
     setsid bash -c '
         while kill -0 "$1" 2>/dev/null; do sleep 2; done
-        timeout 10 pkexec "$2" "$3" set auto </dev/null >/dev/null 2>&1
+        if [[ "$2" == direct ]]; then
+            printf "auto\n" > "$5" 2>/dev/null
+        else
+            timeout 10 pkexec "$2" "$3" set auto </dev/null >/dev/null 2>&1
+        fi
         rm -f "$4"
-    ' larp-gpu-perf "$run_pid" "$helper" "$card" "$marker" </dev/null >/dev/null 2>&1 &
+    ' larp-gpu-perf "$run_pid" "$helper" "$card" "$marker" "$level_file" </dev/null >/dev/null 2>&1 &
     disown 2>/dev/null || true
 }
 

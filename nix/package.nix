@@ -45,6 +45,9 @@
   # AMD FidelityFX SDK 2.4.0 DLLs (MIT) as fsr/: FSR upscaling and frame
   # generation without running radeonvi-get-runtimes.
   withFidelityFX ? true,
+  # Defaults for the launch environment, baked into the wrappers (the
+  # environment and linux.env still win), e.g. { LARP_HDR = "0"; }.
+  extraEnv ? { },
 }:
 let
   fs = lib.fileset;
@@ -152,7 +155,17 @@ stdenvNoCC.mkDerivation (finalAttrs: {
   # the wrappers point at the patched scripts.
   postFixup = ''
     share=$out/share/radeonvi
-    common=(--prefix PATH : ${runtimePath} --run ${lib.escapeShellArg runtimeDir})
+    common=(--prefix PATH : ${runtimePath} --run ${lib.escapeShellArg runtimeDir} ${
+      lib.escapeShellArgs (
+        lib.concatLists (
+          lib.mapAttrsToList (k: v: [
+            "--set-default"
+            k
+            (toString v)
+          ]) extraEnv
+        )
+      )
+    })
     makeShellWrapper "$share/scripts/run-linux.sh" $out/bin/radeonvi "''${common[@]}"
     makeShellWrapper "$share/scripts/get-runtimes-linux.sh" $out/bin/radeonvi-get-runtimes "''${common[@]}"
     makeShellWrapper "$share/scripts/auto-bench.py" $out/bin/radeonvi-bench "''${common[@]}"

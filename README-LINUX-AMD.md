@@ -49,7 +49,7 @@ nix build github:Andbal23/RadeonVI#radeonvi-engine   # vodka.exe + shader-replac
 
 The package installs `radeonvi` (`scripts/run-linux.sh`), `radeonvi-launcher`, `radeonvi-get-runtimes`, `radeonvi-bench` and `radeonvi-verify-log`, plus a desktop entry. The store is read-only, so settings go in `~/.config/vodka-linux-amd/linux.env`. Runtimes you add (`fsr/`, `xess/`, `SDL3.dll`, `d3dcompiler_47.dll`) go in `VODKA_RUNTIME_DIR`, which defaults to `~/.local/share/vodka-linux-amd/runtime`. They take precedence over the packaged ones.
 
-Proton is found in the usual Steam folders and in `STEAM_EXTRA_COMPAT_TOOLS_PATHS`. That covers GE-Proton installed through `programs.steam.extraCompatPackages = [ pkgs.proton-ge-bin ]`. GameMode's `gpuclockctl` is found beside `gamemoderun`, so the card's top power state also works on NixOS for members of the `gamemode` group.
+Proton is found in the usual Steam folders and in `STEAM_EXTRA_COMPAT_TOOLS_PATHS`. That covers GE-Proton installed through `programs.steam.extraCompatPackages = [ pkgs.proton-ge-bin ]`. GameMode's `gpuclockctl` is found beside `gamemoderun`, so the card's top power state also works on NixOS for members of the `gamemode` group. When the user can write `power_dpm_force_performance_level` directly, as `gpuPerf.enable` sets up, the launch needs neither GameMode nor pkexec.
 
 The launch runs GE-Proton's Wine directly, outside Steam, which on NixOS needs `programs.nix-ld`. The NixOS module turns it on:
 
@@ -62,6 +62,8 @@ The launch runs GE-Proton's Wine directly, outside Steam, which on NixOS needs `
     enable = true;          # package, nix-ld and GameMode
     # d3dcompiler.enable = false;  # leave out d3dcompiler_47.dll
     # fidelityfx.enable = false;   # leave out the FSR DLLs
+    gpuPerf.enable = true;  # optional: lets the "video" group hold the card's top power state, no pkexec needed
+    environment.LARP_HDR = "0";  # optional: launch defaults; the environment and linux.env still win
     ntsync.enable = true;   # optional: ntsync module and /dev/ntsync access
   };
 }
