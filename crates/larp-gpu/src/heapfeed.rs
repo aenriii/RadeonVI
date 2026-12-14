@@ -1155,6 +1155,7 @@ impl Feed {
         to: usize,
         made: &mut Option<Made>,
         later: &mut DirectWrites,
+        later_mask: &mut direct::OrderMask,
     ) -> Result<(), Want> {
         if self.direct == 0 {
             return self.queue(start, from, to, made);
@@ -1180,6 +1181,7 @@ impl Feed {
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, to - from) };
             return Ok(());
         }
+        later_mask.add(from - start, to - start);
         later.push((from, dst, to - from));
         Ok(())
     }
@@ -2194,9 +2196,10 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut refused = false;
     // `LARP_HEAP_DIRECT`: ranges taken for writing in place, written once the lock is let go.
     let mut in_place = DirectWrites::new();
+    let time_hold = crate::host::log_uploads() || tracing::enabled!(tracing::Level::DEBUG);
     loop {
         let mut feed = feed();
-        let held = std::time::Instant::now();
+        let held = time_hold.then(std::time::Instant::now);
         let Some(heap) = &feed.heap else {
             drop(feed);
             drop(made);
@@ -2207,11 +2210,12 @@ pub fn written(address: usize, len: usize, event: Event) {
         let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
+        let mut direct_mask = direct::OrderMask::default();
         if from < to {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
             for (a, b) in pieces {
-                if let Err(want) = feed.put(start, a, b, &mut made, &mut in_place) {
+                if let Err(want) = feed.put(start, a, b, &mut made, &mut in_place, &mut direct_mask) {
                     wanted = Some((want, a));
                     break;
                 }
@@ -2236,28 +2240,29 @@ pub fn written(address: usize, len: usize, event: Event) {
                 count(REFUSED + 1, (passed - kept) as u64);
             }
         }
-        // `LARP_HEAP_DIRECT`: the memcpy order taken while the feed's lock
-        // is still held (P1: concurrent announcements' bytes land in
-        // decision order, never interleaved), the epoch entered under it
-        // too so the cut waits for these bytes.
+        // `LARP_HEAP_DIRECT`: reserve per-bucket write tickets non-blockingly
+        // while `FEED` is held so overlapping writes preserve decision order
+        // without blocking inside `FEED`, and enter the epoch so cuts wait.
         let direct = if in_place.is_empty() {
             None
         } else {
-            Some((direct::write_order(), direct::writing(in_place.len())))
+            Some((direct::reserve_write_order(direct_mask), direct::writing(in_place.len())))
         };
         drop(feed);
-        let micros = held.elapsed().as_micros() as u64;
-        if micros != 0 {
-            count(HELD_US, micros);
+        if let Some(held) = held {
+            let micros = held.elapsed().as_micros() as u64;
+            if micros != 0 {
+                count(HELD_US, micros);
+            }
         }
-        // `LARP_HEAP_DIRECT`: the bytes taken in place, with no feed lock
-        // held but serialized against each other in announcement order.
-        if let Some((order, direct_epoch)) = direct {
+        // `LARP_HEAP_DIRECT`: copy in place with `FEED` dropped; disjoint
+        // buckets run in parallel while overlapping buckets wait in ticket order.
+        if let Some((mut order, direct_epoch)) = direct {
+            order.wait();
             for &(from, dst, len) in &in_place {
                 take(from, dst, len);
             }
-            direct::written(direct_epoch, in_place.len());
-            drop(order);
+            direct::finish_write(order, direct_epoch, in_place.len());
             in_place.clear();
         }
         // Made for a range that came out otherwise: dropped unlocked.

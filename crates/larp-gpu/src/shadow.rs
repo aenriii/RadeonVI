@@ -1346,10 +1346,13 @@ struct WideBatch<T, F> {
 unsafe impl<T: Send, F: Sync> Sync for WideBatch<T, F> {}
 
 impl<T: Send, F: Fn(T) + Sync> WideBatch<T, F> {
-    fn new(items: Vec<T>, work: F) -> Self {
+    fn new(items: impl Iterator<Item = T>, work: F) -> Self {
+        // Materialize the owned slots before publishing work. The iterator
+        // may borrow a submitter's scratch buffer, but no worker does.
+        let items: Box<[_]> = items.map(|item| std::cell::UnsafeCell::new(Some(item))).collect();
         let len = items.len();
         Self {
-            items: items.into_iter().map(|item| std::cell::UnsafeCell::new(Some(item))).collect(),
+            items,
             work,
             next: AtomicUsize::new(0),
             remaining: AtomicUsize::new(len),
@@ -1490,10 +1493,11 @@ fn workers() -> &'static Workers {
 /// returning once all items have finished. The caller resumes the first
 /// job panic once the batch has completed.
 pub(crate) fn wide_for_each<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>(
-    items: Vec<T>,
+    items: impl IntoIterator<Item = T, IntoIter: ExactSizeIterator>,
     work: F,
 ) {
     let _zone = larp_tracy::zone!("refreshes spread over threads");
+    let items = items.into_iter();
     if items.len() < 2 {
         for item in items {
             work(item);
@@ -6504,6 +6508,25 @@ mod wide_pool_tests {
             s.fetch_add(v, Ordering::Relaxed);
         });
         assert_eq!(sum.load(Ordering::Relaxed), 512 * 513 / 2);
+    }
+
+    #[test]
+    fn wide_for_each_drains_owned_jobs_and_reuses_submission_storage() {
+        let mut jobs = Vec::with_capacity(257);
+        let capacity = jobs.capacity();
+        let seen = Arc::new((0..257).map(|_| AtomicU64::new(0)).collect::<Vec<_>>());
+        for len in [257usize, 1, 0, 17] {
+            jobs.extend((0..len).map(Box::new));
+            let counts = seen.clone();
+            wide_for_each(jobs.drain(..), move |job| {
+                counts[*job].fetch_add(1, Ordering::Relaxed);
+            });
+            assert!(jobs.is_empty());
+            assert_eq!(jobs.capacity(), capacity);
+            for (i, count) in seen.iter().enumerate() {
+                assert_eq!(count.swap(0, Ordering::Relaxed), u64::from(i < len));
+            }
+        }
     }
 
     #[test]

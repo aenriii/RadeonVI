@@ -1,5 +1,5 @@
 //! Where the title's frame stands in the layer, with the card's time
-//! summed (`LARP_CARD_TIMES`; nothing otherwise): what the frame line
+//! summed (`LARP_CARD_TIMES`) or queue calls alone (`LARP_QUEUE_TIMES=1`): what the frame line
 //! cannot say when no thread and not the card is at its limit.
 //!
 //! The title's frame is a chain of its own threads:
@@ -119,16 +119,25 @@ thread_local! {
 /// A call being timed ([`call`]).
 pub(crate) struct Timed(Option<(Call, Instant)>);
 
+// Queue wall time alone, without writing timestamp queries into draw lists.
+// Full card timing owns these counters when both options are requested.
+fn calls_only() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_QUEUE_TIMES").is_ok_and(|v| v == "1") && !crate::cardzones::times())
+}
+
 /// The title made the call `what` on this thread: timed until what this
 /// returns is dropped.
 pub(crate) fn call(what: Call) -> Timed {
-    if !crate::cardzones::times() || INSIDE.replace(true) {
+    if !(crate::cardzones::times() || calls_only()) || INSIDE.replace(true) {
         return Timed(None);
     }
-    match what {
-        Call::Present => PRESENT_AT.store(now(), Relaxed),
-        Call::Execute => happened(Then::Execute),
-        _ => {}
+    if crate::cardzones::times() {
+        match what {
+            Call::Present => PRESENT_AT.store(now(), Relaxed),
+            Call::Execute => happened(Then::Execute),
+            _ => {}
+        }
     }
     Timed(Some((what, Instant::now())))
 }
@@ -310,6 +319,38 @@ fn sleeps(frames: f64) {
     );
 }
 
+fn take_calls(frames: f64) -> Vec<String> {
+    IN.iter()
+        .zip(NAMES)
+        .filter_map(|(sum, name)| {
+            let [n, us, longest] = sum.each_ref().map(|c| c.swap(0, Relaxed));
+            (n > 0).then(|| {
+                format!("{name} {:.2} ({:.1}, {:.2})", us as f64 / 1e3 / frames, n as f64 / frames, longest as f64 / 1e3)
+            })
+        })
+        .collect()
+}
+
+// This interval is inside ExecuteCommandLists. Never add it to the
+// outer duration when accounting for a frame.
+static TRANSLATION_US: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn translated(us: u64) {
+    if us != 0 && calls_only() {
+        TRANSLATION_US.fetch_add(us, Relaxed);
+    }
+}
+
+pub(crate) fn report_calls(frames: f64) {
+    if calls_only() {
+        tracing::info!(
+            translation_ms = TRANSLATION_US.swap(0, Relaxed) as f64 / 1000.0 / frames,
+            "queue wall times (LARP_QUEUE_TIMES) over {frames:.0} frames, ms/frame (calls/frame, max ms): {}",
+            take_calls(frames).join("; ")
+        );
+    }
+}
+
 /// Behind the report of the card's time: the sums here since the last
 /// report, `frames` being the frames of that time.
 pub(crate) fn report(frames: f64) {
@@ -328,16 +369,7 @@ pub(crate) fn report(frames: f64) {
              ExecuteCommandLists begun: {executes}",
         );
     }
-    let calls: Vec<String> = IN
-        .iter()
-        .zip(NAMES)
-        .filter_map(|(sum, name)| {
-            let [n, us, longest] = sum.each_ref().map(|c| c.swap(0, Relaxed));
-            (n > 0).then(|| {
-                format!("{name} {:.2} ({:.1}, {:.2})", us as f64 / 1e3 / frames, n as f64 / frames, longest as f64 / 1e3)
-            })
-        })
-        .collect();
+    let calls = take_calls(frames);
     let [slept, slept_us] = SLEPT.each_ref().map(|c| c.swap(0, Relaxed));
     let mut sums = std::mem::take(&mut FENCES.lock().unwrap_or_else(|e| e.into_inner()).sums);
     sums.sort_by_key(|s| std::cmp::Reverse(s.1[0]));

@@ -1,5 +1,44 @@
 # Changelog
 
+## RadeonVI 0.7.8 (experimental)
+
+- **Flatter frame pacing with the fed heap written in place (`LARP_HEAP_DIRECT=1`), no change in what is drawn:**
+  - A write in place waiting for its turn, and a submission's cut waiting for the bytes of writes in place, used to fall back to 1 ms sleeps. A sleeping writer kept the writers behind it, and the cut behind them, waiting for the rest of its millisecond. Waiters now sleep on a condition variable and are woken by the store they wait for; 1 ms remains the longest a waiter goes without looking again. The order and the bytes of the writes are unchanged.
+  - Measured on an RX 6800 XT + Ryzen 7 5700X at 3440x1440, FSR 4.1.2, hardware ray tracing on. Headless heavy scene (~6500 draws): the submit thread's wait at the cut fell from 1.7-1.9 to 0.56-0.64 ms a frame. Driving, Performance upscaling, frame generation off, one 5-minute session each: 99th percentile frame interval 51.8 -> 43.9 ms, 95th 42.8 -> 38.7 ms, frames over 65 ms 8.0 -> 1.7 a minute. Average frame rate is unchanged within run-to-run noise (33.5 vs 32.5 FPS).
+- **`LARP_HEAP_DIRECT_STATS=1` (diagnostic, default off):** a second meter line that splits the fed heap's in-flight fallbacks (post-cut window against stripe marks), times the window and the cut's wait, and counts write-order waits. Registered in `pipeline::manifest::RUNTIME_ONLY`.
+- Tried and not shipped (no measurable frame-rate or pacing gain): 256 write-order buckets at 64 KiB (a regression), 1024 buckets at 1 KiB.
+- `README.md`: a platform support block (Linux, AMD Radeon RDNA 2/3/4, tested configuration, PortWatch Lab settings).
+
+640 GPU tests passed under Wine (`0 failed`, `19 ignored`). Not yet covered by a long session or by frame generation on; published as a pre-release for that reason.
+
+## RadeonVI 0.7.7
+
+- **Break the `heapfeed` `FEED -> WRITE_ORDER` lock convoy (`LARP_HEAP_DIRECT=1`):**
+  - Replace the single global `WRITE_ORDER` mutex (which blocked threads inside `FEED` waiting on another thread's PCIe write-combining memcpy) with a 64-bucket cache-line-aligned non-blocking ticket serializer (`reserve_write_order` / `finish_write`). Disjoint ranges now copy to VRAM in parallel while overlapping ranges stay strictly ordered across `SFENCE`, with a single-fence finish path and guaranteed deadlock freedom (strict DAG by `FEED` reservation order).
+  - Pack per-stripe `copy` and `direct` marks into a single 16-byte `StripeMark` struct (one cache line instead of two) and tighten stripe granularity from `4 KiB` to `1 KiB` (`SPAN = 1024`) to cut false-sharing `CopyPending` cascades on small ~128-byte heap writes.
+- **`sendprep`-compatible `submit-ahead v2` (`LARP_SUBMIT_AHEAD=1`, opt-in):**
+  - Preserve per-title-list slice boundaries and `has_setup_sync` metadata across `list::detach_with_spans` and route `Ahead::run` through `sendprep::execute_detached` so heavy detached submissions still split into dependency-closed groups on `larp-submit-ahead`.
+  - Lower `larp-submit-ahead` default priority from `THREAD_PRIORITY_HIGHEST` to `THREAD_PRIORITY_ABOVE_NORMAL` (matching `larp-list-*` workers so deferred command-list translation is not preempted; overridable via `LARP_SUBMIT_AHEAD_PRIORITY=normal|above_normal|highest`, classified as `RUNTIME_ONLY` in `pipeline::manifest`).
+  - Replace dual `SeqCst` `PUSHED`/`DONE` atomics with a single linearizable `IN_FLIGHT` counter, merge `done` + next-pop into one `LINE` lock acquisition per item, and skip `RAN`/`GIVEN` condvar wakeups when no thread is waiting.
+
+638 GPU tests passed under Wine (`0 failed`, `19 ignored`). Headless Wayland runs verified zero errors, zero dropped draws, zero `order_violations`, and zero `sent_with_unsent_dependency` with both `LARP_SUBMIT_AHEAD=0` and `LARP_SUBMIT_AHEAD=1`.
+
+## RadeonVI 0.7.6
+
+- Lower CPU overhead across command-list recording, descriptor staging, and upload hot paths (zero visual changes):
+  - Reuse per-thread refresh batches, drain refreshes directly into worker slots, sort short pending queues on the stack, and split pending command-list queues by graphics/compute.
+  - Add lock-free transient descriptor table reads, deduplicate `descriptor::words_for` / `shape_number` hashing with a TLS-first cache, and avoid double placed-descriptor normalization.
+  - Replace the `rep movsq`/`rep movsb` tail in `larp_read_in_place_avx2` with a 16-byte SSE + scalar tail while preserving VEH fault recovery.
+  - Hold transient copy buffers per batch (`Deferred::held_spans`) instead of per-draw `Arc<Shadow>` clones, skip double-clears on fresh pooled `HostList`/`State` objects, cache `execute_indirect` spans (1-entry MRU), precompute hot `HostPipeline`/`Stage` flags, batch draw/dispatch counters in TLS, and gate diagnostic-only `Instant::now()` timers in `heapfeed` and `framewaits`.
+  - Fix 5-second `LARP_SUBMIT_AHEAD` telemetry counter division (`report_frames`); keep `LARP_SUBMIT_AHEAD` opt-in (`0` by default) pending further pacing work.
+- PortWatch Lab & Linux UX polish:
+  - Add `--portwatch` flag to `scripts/run-linux.sh` (4K `3840x2160`, FSR Quality, RT on, no frame generation, `LARP_STREAM_THIN=off`) and preserve caller-set `LARP_*` overrides across `linux.env`.
+  - Seed fresh `settings.ini` with Series X defaults (`[picture]`, `upscaler_mode = quality`, `frame_generation = off`, `frame_rate = 60`, `upscaler_sharpening = 0.4`), align default `LARP_HDR_PAPER_WHITE` to `150`, and allow `--sdr` with `scripts/auto-bench.py --portwatch-evidence`.
+  - Add `LARP_GPU_PERF` to `pipeline::manifest::RUNTIME_ONLY` so toggling GPU power state never invalidates shader caches; bundle `scripts/get-runtimes-linux.sh` and `docs/ultrawide-rdna2-073.md` in release tarballs.
+  - Refresh `README.md` and `README-LINUX-AMD.md` with accurate card-budget math, RDNA 4 support, and PortWatch Lab quick-start instructions.
+
+635 GPU tests passed under Wine (`0 failed`, `19 ignored`).
+
 ## RadeonVI 0.7.5 (experimental)
 
 - Hold the Radeon card at its top power state while the game runs (`power_dpm_force_performance_level=high`, back to `auto` when it ends) through GameMode's helper, for members of the `gamemode` group. On an RX 6800 XT the same scene ran at 20 to 26 FPS on `auto` and a steady 28 FPS on `high` with frame generation, with the 1% low up from 15-18 to 22. `LARP_GPU_PERF=0` turns it off.

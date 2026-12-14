@@ -566,12 +566,23 @@ pub(crate) struct Stage {
     /// heap's structure slots show (`crate::rt::heap_structures`).
     pub(crate) heap_structures: bool,
     /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) quad: bool,
     /// The stage fell back to the unreplaced translation after D3D12 refused
     /// a pipeline that used a shader replacement (`Shader::unreplaced_translated`).
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) fallback: bool,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Arc<Plan>,
+    /// Cached from `Translated` at pipeline creation so hot draw/dispatch
+    /// binds avoid `OnceLock::get` on every stage.
+    pub(crate) stores: bool,
+    pub(crate) stores_by_address: bool,
+    pub(crate) stores_images: bool,
+    pub(crate) has_half_views: bool,
+    pub(crate) replaced: bool,
+    pub(crate) threads: Option<[u32; 3]>,
+    pub(crate) user_data_entries: Vec<larp_shader::emit::UserData>,
 }
 
 /// What a bind of a stage reads of its program alone, laid out once when
@@ -721,6 +732,7 @@ impl Plan {
 }
 
 impl Stage {
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) fn translated(&self) -> &Translated {
         if self.quad {
             self.shader.quad_translated()
@@ -802,6 +814,10 @@ pub(crate) struct HostPipeline {
     pub(crate) root_unk: Option<windows::core::IUnknown>,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
+    /// Precomputed `stages.iter().any(|s| s.plan.lists)` for `State::bind`.
+    pub(crate) any_lists: bool,
+    /// Precomputed `stages.iter().any(|s| s.stores)` for `State::execute_indirect`.
+    pub(crate) any_stores: bool,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
     pub(crate) inputs: Arc<[Input]>,
@@ -970,6 +986,13 @@ impl HostPipeline {
                 quad,
                 fallback: stage_fallback,
                 plan: translated.plan(),
+                stores: translated.stores,
+                stores_by_address: translated.stores_by_address,
+                stores_images: translated.stores_images,
+                has_half_views: !t.half_views.is_empty(),
+                replaced: translated.replaced,
+                threads: translated.threads,
+                user_data_entries: t.user_data.clone(),
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
@@ -1222,11 +1245,13 @@ impl HostPipeline {
             let group_base = bound.first().and_then(|stage| {
                 let (param, _) = stage.user_data?;
                 let base = larp_shader::RootType::Other(larp_shader::emit::USER_GROUP_BASE);
-                let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
+                let word = stage.user_data_entries.iter().find(|u| u.root == base)?;
                 Some((param, word.index))
             });
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
+            let any_lists = bound.iter().any(|s| s.plan.lists);
+            let any_stores = bound.iter().any(|s| s.stores);
             return Some(HostPipeline {
                 bind_trace: BindTrace::new(name),
                 compute: true,
@@ -1236,6 +1261,8 @@ impl HostPipeline {
                 pso_unk,
                 root_unk,
                 stages: bound,
+                any_lists,
+                any_stores,
                 name: format!("{shaders:?}").into(),
                 slots: 0,
                 inputs: Arc::from([]),
@@ -1309,6 +1336,8 @@ impl HostPipeline {
             crate::host::name(&pso, || format!("{shaders:?}"));
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
+            let any_lists = bound.iter().any(|s| s.plan.lists);
+            let any_stores = bound.iter().any(|s| s.stores);
             return Some(HostPipeline {
                 bind_trace: BindTrace::new(name),
                 compute: false,
@@ -1318,6 +1347,8 @@ impl HostPipeline {
                 pso_unk,
                 root_unk,
                 stages: bound,
+                any_lists,
+                any_stores,
                 name: format!("{shaders:?}").into(),
                 slots: 0,
                 inputs: Arc::from([]),
@@ -1470,6 +1501,8 @@ impl HostPipeline {
         let (inputs, input_ranges) = input_layout(if zero_gs_rect { Vec::new() } else { g.elements() });
         let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
         let root_unk = root.cast::<windows::core::IUnknown>().ok();
+        let any_lists = bound.iter().any(|s| s.plan.lists);
+        let any_stores = bound.iter().any(|s| s.stores);
         Some(HostPipeline {
             bind_trace: BindTrace::new(blob),
             compute: false,
@@ -1479,6 +1512,8 @@ impl HostPipeline {
             pso_unk,
             root_unk,
             stages: bound,
+            any_lists,
+            any_stores,
             name: format!("{shaders:?}").into(),
             slots: if zero_gs_rect { 0 } else { g.slots() },
             inputs,

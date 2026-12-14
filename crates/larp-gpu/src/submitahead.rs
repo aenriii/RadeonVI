@@ -42,7 +42,7 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
+use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -53,6 +53,22 @@ const MOST_QUEUED: usize = 64;
 fn opted_value(v: &str) -> bool {
     let v = v.trim();
     v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+}
+
+/// Worker thread priority from `LARP_SUBMIT_AHEAD_PRIORITY`
+/// (`normal`, `above_normal` [default], or `highest`). Defaulting to
+/// `above_normal` matches `larp-list-*` workers so `larp-submit-ahead` does
+/// not preempt the deferred-list translation threads it waits on.
+fn worker_priority_name() -> &'static str {
+    static NAME: OnceLock<&'static str> = OnceLock::new();
+    *NAME.get_or_init(|| {
+        let v = std::env::var("LARP_SUBMIT_AHEAD_PRIORITY").unwrap_or_default();
+        match v.trim().to_ascii_lowercase().as_str() {
+            "normal" | "0" => "normal",
+            "highest" | "2" => "highest",
+            _ => "above_normal",
+        }
+    })
 }
 
 /// Whether `LARP_SUBMIT_AHEAD=1` is active (opt-in, default off).
@@ -67,8 +83,9 @@ pub(crate) fn on() -> bool {
             return false;
         }
         tracing::info!(
-            "submit ahead (LARP_SUBMIT_AHEAD=1): title queue calls run in order on larp-submit-ahead; \
-             ExecuteCommandLists returns once host lists are detached"
+            priority = worker_priority_name(),
+            "submit ahead (LARP_SUBMIT_AHEAD=1): title queue calls run in order on larp-submit-ahead \
+             with sendprep group splitting; ExecuteCommandLists returns once host lists are detached"
         );
         true
     })
@@ -82,21 +99,21 @@ enum Work {
     Call(Box<dyn FnOnce() + Send>),
 }
 
-/// Pending calls in FIFO order, plus monotonic pushed/done counters.
+/// Pending calls in FIFO order, plus monotonic pushed/done counters and waiter count.
 struct Line {
     queue: VecDeque<(Work, Instant)>,
     pushed: u64,
     done: u64,
+    waiters: usize,
 }
 
-static LINE: Mutex<Line> = Mutex::new(Line { queue: VecDeque::new(), pushed: 0, done: 0 });
+static LINE: Mutex<Line> = Mutex::new(Line { queue: VecDeque::new(), pushed: 0, done: 0, waiters: 0 });
 /// Signalled when work is pushed to [`LINE`].
 static GIVEN: Condvar = Condvar::new();
-/// Signalled when the worker completes work (wakes drains and full-queue waiters).
+/// Signalled when the worker completes work or frees a full-line slot (only when `waiters > 0`).
 static RAN: Condvar = Condvar::new();
-/// Lock-free mirror of [`Line::pushed`] and [`Line::done`] for [`busy`] (updated under [`LINE`]).
-static PUSHED: AtomicU64 = AtomicU64::new(0);
-static DONE: AtomicU64 = AtomicU64::new(0);
+/// Single linearizable count of enqueued-but-unfinished calls for lock-free [`busy`] checks.
+static IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     /// True on the `larp-submit-ahead` worker thread.
@@ -109,7 +126,7 @@ fn lock() -> std::sync::MutexGuard<'static, Line> {
 
 /// Whether any queued calls have not yet finished running. False when off.
 pub(crate) fn busy() -> bool {
-    on() && PUSHED.load(SeqCst) != DONE.load(SeqCst)
+    on() && IN_FLIGHT.load(Acquire) != 0
 }
 
 /// Reason the title thread drained the worker ([`drain`]).
@@ -169,18 +186,23 @@ fn push(work: Work) {
     let mut line = lock();
     if line.queue.len() >= MOST_QUEUED {
         let began = Instant::now();
+        line.waiters += 1;
         while line.queue.len() >= MOST_QUEUED {
             line = RAN.wait(line).unwrap_or_else(|e| e.into_inner());
         }
+        line.waiters -= 1;
         add(FULL, 1);
         add(FULL_US, began.elapsed().as_micros() as u64);
     }
+    let was_empty = line.queue.is_empty();
     line.queue.push_back((work, Instant::now()));
     line.pushed += 1;
-    PUSHED.store(line.pushed, SeqCst);
+    IN_FLIGHT.fetch_add(1, Release);
     STATS[QUEUED_MOST].fetch_max(line.queue.len() as u64, Relaxed);
     drop(line);
-    GIVEN.notify_one();
+    if was_empty {
+        GIVEN.notify_one();
+    }
 }
 
 /// Enqueues a detached title submission (taken starting at `began`).
@@ -213,9 +235,11 @@ fn wait_all(why: Drain) {
     if line.done >= target {
         return;
     }
+    line.waiters += 1;
     while line.done < target {
         line = RAN.wait(line).unwrap_or_else(|e| e.into_inner());
     }
+    line.waiters -= 1;
     drop(line);
     add(DRAINS + 2 * why as usize, 1);
     add(DRAINS + 2 * why as usize + 1, began.elapsed().as_micros() as u64);
@@ -232,19 +256,38 @@ fn run(work: Work) {
 fn worker() {
     WORKER.set(true);
     crate::host::frame_thread();
-    // Match the title's submit thread priority so queued submissions are not delayed behind bulk workers.
+    // Match `larp-list-*` (`above_normal` by default) so `larp-submit-ahead`
+    // does not preempt the deferred-list workers it waits on.
     // SAFETY: GetCurrentThread returns a valid pseudo-handle for this thread.
     unsafe {
         use windows::Win32::System::Threading::*;
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        let prio = match worker_priority_name() {
+            "normal" => THREAD_PRIORITY_NORMAL,
+            "highest" => THREAD_PRIORITY_HIGHEST,
+            _ => THREAD_PRIORITY_ABOVE_NORMAL,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), prio);
     }
+    let mut finished_one = false;
     loop {
         let (work, at) = {
             let mut line = lock();
+            if finished_one {
+                line.done += 1;
+                IN_FLIGHT.fetch_sub(1, Release);
+                if line.waiters > 0 {
+                    RAN.notify_all();
+                }
+                finished_one = false;
+            }
             while line.queue.is_empty() {
                 line = GIVEN.wait(line).unwrap_or_else(|e| e.into_inner());
             }
+            let was_full = line.queue.len() >= MOST_QUEUED;
             let Some((work, at)) = line.queue.pop_front() else { continue };
+            if was_full && line.waiters > 0 {
+                RAN.notify_all();
+            }
             (work, at)
         };
         let delay = at.elapsed().as_micros() as u64;
@@ -261,12 +304,7 @@ fn worker() {
             std::process::abort();
         }
         add(RUN_US, began.elapsed().as_micros() as u64);
-        {
-            let mut line = lock();
-            line.done += 1;
-            DONE.store(line.done, SeqCst);
-        }
-        RAN.notify_all();
+        finished_one = true;
     }
 }
 
@@ -344,5 +382,28 @@ mod tests {
         }
         wait_all(Drain::Other);
         assert_eq!(*seen.lock().unwrap(), (0..200).collect::<Vec<_>>());
+        assert_eq!(super::IN_FLIGHT.load(super::Acquire), 0);
+    }
+
+    #[test]
+    fn in_flight_stays_nonzero_until_queued_work_completes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let gate = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(AtomicBool::new(false));
+        let gate_c = Arc::clone(&gate);
+        let started_c = Arc::clone(&started);
+        push(Work::Call(Box::new(move || {
+            started_c.store(true, Ordering::Release);
+            while !gate_c.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+        })));
+        while !started.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        assert!(super::IN_FLIGHT.load(super::Acquire) >= 1);
+        gate.store(true, Ordering::Release);
+        wait_all(Drain::Present);
+        assert_eq!(super::IN_FLIGHT.load(super::Acquire), 0);
     }
 }

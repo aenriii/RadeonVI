@@ -302,33 +302,64 @@ struct Plan {
     summaries: Vec<Summary>,
 }
 
-/// Fast zero-allocation lower-bound weight estimate for `lists` so small
-/// submissions (~85%+ of calls) skip `FastSet`, `line()` locking/cloning,
-/// and per-list `Summary` heap allocations completely.
-fn quick_weight(lists: &[This], threshold: u64) -> u64 {
+fn quick_weight_hosts<'a>(hosts: impl Iterator<Item = &'a super::HostList>, threshold: u64) -> u64 {
     use super::Step;
     let mut total = 0u64;
-    for &l in lists {
-        for h in crate::list::host_lists_of(l) {
-            let d = h.deferred();
-            total += 1 + d.copies.len() as u64;
-            if total >= threshold {
-                return total;
-            }
-            for step in &d.copies {
-                match step {
-                    &Step::Copy(_, _, len, _) | &Step::Fill(_, _, len, _) => {
-                        total += (len >> 16) as u64;
-                        if total >= threshold {
-                            return total;
-                        }
+    for h in hosts {
+        let d = h.deferred();
+        total += 1 + d.copies.len() as u64;
+        if total >= threshold {
+            return total;
+        }
+        for step in &d.copies {
+            match step {
+                &Step::Copy(_, _, len, _) | &Step::Fill(_, _, len, _) => {
+                    total += (len >> 16) as u64;
+                    if total >= threshold {
+                        return total;
                     }
-                    _ => {}
                 }
+                _ => {}
             }
         }
     }
     total
+}
+
+/// Fast zero-allocation lower-bound weight estimate for `lists` so small
+/// submissions (~85%+ of calls) skip `FastSet`, `line()` locking/cloning,
+/// and per-list `Summary` heap allocations completely.
+fn quick_weight(lists: &[This], threshold: u64) -> u64 {
+    quick_weight_hosts(lists.iter().flat_map(|&l| crate::list::host_lists_of(l)), threshold)
+}
+
+fn quick_weight_detached(taken: &[crate::list::Detached], threshold: u64) -> u64 {
+    quick_weight_hosts(taken.iter().map(crate::list::Detached::host), threshold)
+}
+
+fn plan_detached_with(
+    taken: &[crate::list::Detached],
+    spans: &[crate::list::DetachedSpan],
+    threshold: u64,
+) -> Plan {
+    let n = spans.len();
+    let mut counts = Vec::with_capacity(n);
+    let (written, by_copy) = {
+        let line = super::line();
+        (line.written.clone(), line.by_copy.clone())
+    };
+    let sums: Vec<Summary> = spans
+        .iter()
+        .map(|span| {
+            let slice = &taken[span.start..span.end];
+            counts.push(slice.len());
+            let mut summary = summary(slice.iter().map(crate::list::Detached::host), Some((&written, &by_copy)));
+            summary.run |= span.setup_sync;
+            summary
+        })
+        .collect();
+    let bounds = cut_bounds_with(&sums, parts(), threshold);
+    Plan { bounds, hosts: counts, summaries: sums }
 }
 
 /// Plans the cuts of `lists` (the call's lists that run at once).
@@ -535,6 +566,120 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         add(ADVANCE_US, advance);
     }
     true
+}
+
+/// Runs an already-detached submission from `LARP_SUBMIT_AHEAD` (`Ahead::run`)
+/// through the same dependency-closed group splitting as [`execute`], keeping
+/// `host.submitted` held across groups so the GPU can start earlier groups
+/// while `larp-submit-ahead` prepares the rest.
+pub(crate) fn execute_detached(
+    host: &super::Host,
+    taken: Vec<crate::list::Detached>,
+    order: Vec<usize>,
+    spans: &[crate::list::DetachedSpan],
+    queue: usize,
+) {
+    let m = mode();
+    if m == OFF {
+        host.execute_late(taken, order, queue, [0; 2]);
+        return;
+    }
+    line_due();
+    add(CALLS, 1);
+    if spans.len() < 2 || order.len() != taken.len() {
+        if order.len() != taken.len() {
+            add(CUT_TWICE, 1);
+        } else {
+            add(SMALL, 1);
+        }
+        host.execute_late(taken, order, queue, [0; 2]);
+        return;
+    }
+    let threshold = min_weight();
+    if quick_weight_detached(&taken, threshold) < threshold {
+        add(SMALL, 1);
+        host.execute_late(taken, order, queue, [0; 2]);
+        return;
+    }
+    let planning = Instant::now();
+    let mut submitted = Some(host.submitted.lock().unwrap_or_else(|e| e.into_inner()));
+    let plan = plan_detached_with(&taken, spans, threshold);
+    add(PLAN_US, planning.elapsed().as_micros() as u64);
+    let groups = plan.bounds.len() - 1;
+    if groups == 1 {
+        drop(host.execute_late_group(taken, order, queue, [0; 2], submitted));
+        return;
+    }
+    let _clear = Clear;
+    if m == REPORT {
+        let mut run_ends = Vec::with_capacity(groups);
+        let mut at = 0;
+        for g in 0..groups {
+            at += plan.hosts[plan.bounds[g]..plan.bounds[g + 1]].iter().sum::<usize>();
+            run_ends.push(at);
+        }
+        if at == order.len() && order.iter().enumerate().all(|(i, &o)| i == o) {
+            CALL.with(|c| {
+                *c.borrow_mut() = Some(Call {
+                    mode: m,
+                    bounds: plan.bounds,
+                    summaries: Vec::new(),
+                    run_ends,
+                    group: 0,
+                    last_sent: None,
+                    sends: Vec::new(),
+                    begun: None,
+                    prepared: Vec::new(),
+                })
+            });
+        } else {
+            add(UNMATCHED, 1);
+        }
+        drop(host.execute_late_group(taken, order, queue, [0; 2], submitted));
+        return;
+    }
+    CALL.with(|c| {
+        *c.borrow_mut() = Some(Call {
+            mode: m,
+            bounds: plan.bounds.clone(),
+            summaries: plan.summaries,
+            run_ends: Vec::new(),
+            group: 0,
+            last_sent: None,
+            sends: Vec::new(),
+            begun: None,
+            prepared: Vec::new(),
+        })
+    });
+    let mut iter = taken.into_iter();
+    for g in 0..groups {
+        CALL.with(|c| {
+            if let Some(call) = c.borrow_mut().as_mut() {
+                call.group = g;
+            }
+        });
+        let first_list = plan.bounds[g];
+        let end_list = plan.bounds[g + 1];
+        let chunk_len = if first_list < end_list {
+            spans[end_list - 1].end - spans[first_list].start
+        } else {
+            0
+        };
+        let chunk: Vec<crate::list::Detached> = iter.by_ref().take(chunk_len).collect();
+        let chunk_order: Vec<usize> = (0..chunk.len()).collect();
+        submitted = host.execute_late_group(chunk, chunk_order, queue, [0; 2], submitted);
+    }
+    debug_assert_eq!(iter.len(), 0);
+    drop(submitted);
+    let sends = CALL.with(|c| c.borrow_mut().as_mut().map(|call| std::mem::take(&mut call.sends))).unwrap_or_default();
+    add(GROUPS, sends.len() as u64);
+    if sends.len() > 1 {
+        add(SPLIT, 1);
+        add(EARLY, (sends.len() - 1) as u64);
+        let last = sends[sends.len() - 1];
+        let advance: u64 = sends[..sends.len() - 1].iter().map(|&t| last.duration_since(t).as_micros() as u64).sum();
+        add(ADVANCE_US, advance);
+    }
 }
 
 /// `Host::submit`, on entry.

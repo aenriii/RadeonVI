@@ -15,7 +15,9 @@
 # The tar keeps the layout run-linux.sh expects, rooted at the engine dir:
 #   vodka.exe                       ($root/vodka.exe is run-linux.sh's first candidate)
 #   shader-replace/**               next to vodka.exe (shader_replace.rs folder())
-#   scripts/run-linux.sh, scripts/auto-bench.py, scripts/verify-log.sh
+#   scripts/run-linux.sh, scripts/auto-bench.py, scripts/verify-log.sh,
+#   scripts/get-runtimes-linux.sh
+#   docs/ultrawide-amd.md, docs/ultrawide-rdna2-073.md
 #   config/mangohud.conf
 #   LICENSE, README-LINUX-AMD.md, CHANGELOG.md, licenses/*
 #   ENGINE_MANIFEST.json            {schema, tag, commit, built_at, requires, files{path: sha256}}
@@ -147,10 +149,12 @@ for f in scripts/run-linux.sh scripts/auto-bench.py scripts/verify-log.sh; do
     [[ -f "$f" ]] || die "$f is missing"
     install -m 755 "$f" "$stage/$f"
 done
+[[ -f scripts/get-runtimes-linux.sh ]] && install -m 755 scripts/get-runtimes-linux.sh "$stage/scripts/get-runtimes-linux.sh"
 install -m 644 scripts/portwatch_log.py scripts/fsr4-provision.py "$stage/scripts/"
 install -d "$stage/scripts/lib"
 install -m 644 scripts/lib/hwdetect.sh scripts/lib/fsr4.sh scripts/lib/resolutions.txt "$stage/scripts/lib/"
 install -D -m 644 docs/ultrawide-amd.md "$stage/docs/ultrawide-amd.md"
+[[ -f docs/ultrawide-rdna2-073.md ]] && install -D -m 644 docs/ultrawide-rdna2-073.md "$stage/docs/ultrawide-rdna2-073.md"
 install -m 644 config/mangohud.conf "$stage/config/mangohud.conf"
 install -m 644 LICENSE "$stage/LICENSE"
 for f in README-LINUX-AMD.md CHANGELOG.md; do

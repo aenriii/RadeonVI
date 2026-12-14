@@ -1,7 +1,7 @@
 # RadeonVI (`vodka-linux-amd`) — Linux + AMD Technical Architecture
 
 > **Repository:** [`https://github.com/Andbal23/RadeonVI`](https://github.com/Andbal23/RadeonVI) · **[Back to Overview](README.md)** · **[☕ Buy Me a Coffee](https://www.buymeacoffee.com/andbal)** · **[❤️ Ko-fi](https://ko-fi.com/andbal)**<br>
-> **Built exclusively for Linux + AMD Radeon (Mesa RADV + GE-Proton + Native Wayland HDR10).** Fork of [`skuza-oss/vodka`](https://github.com/skuza-oss/vodka) (`v0.6.3`), licensed under **GPL-3.0-or-later**.  
+> **Built exclusively for Linux + AMD Radeon (Mesa RADV + GE-Proton + Native Wayland HDR10).** Fork of [`skuza-oss/vodka`](https://github.com/skuza-oss/vodka) (`v0.7.0`), licensed under **GPL-3.0-or-later**.  
 > Supports HDR10, FSR upscaling and frame generation, a GTK4 desktop launcher and automated benchmarking. [Ultrawide setup, fork comparison and results](docs/ultrawide-amd.md)
 
 ---
@@ -133,12 +133,12 @@ Further checks on 2026-12-14 (RX 6800 XT, Ryzen 7 5700X, kernel 7.3 zen, 1440p t
    - Launches via `gamemoderun` + `ionice -c 2 -n 0` for maximum DirectStorage I/O & scheduler priority (tip: `sudo usermod -aG gamemode $USER` lets GameMode lift `powersave` CPU governors to `performance` for tighter 1% / 0.1% lows).
    - Holds the Radeon card at its top power state for the run (`power_dpm_force_performance_level=high`, back to `auto` when the game ends) through GameMode's helper, for members of the `gamemode` group. With the driver default the clock follows the load and settles low under a frame-paced game: on an RX 6800 XT the same scene ran at 20-26 FPS on `auto` and a steady 28 FPS on `high`, with higher 1% lows. It draws more power; `LARP_GPU_PERF=0` turns it off.
    - Disables `RADV_EXPERIMENTAL=transfer_queue` and sets `LARP_HEAP_GAP=4096` (cutting copy-queue stalls and boosting 4K static FPS by `+8%`).
-   - Enables `LARP_OPT_RELEASE_HELD=1` (async D3D12 resource reaper), `LARP_KEEP_GRAPHICS_PIPELINES=1`, `LARP_KEEP_WORLD_LOAD=1`, `LARP_QUAD_PREWARM=1`, and auto-calculates `--card-budget` VRAM headroom (`vram_mb - 2560`).
+   - Enables `LARP_OPT_RELEASE_HELD=1` (async D3D12 resource reaper), `LARP_PRELOAD_NO_DEPTH=drawn`, and auto-calculates `--card-budget` VRAM headroom (`vram_mb - clamp(vram_mb / 10, 1024, 2048)` on T1/T2, or `min(system, MemTotal + carve - 12288)` with a `6144` MiB floor on T3 APUs).
    - Skips Windows-only NVIDIA `DXCache` `VirtualQuery` working-set walks on non-NVIDIA GPUs (`crates/larp-gpu/src/drivercache.rs`).
 6. **Native Wayland HDR10, HDR10 Screenshots & Fixed FSR 3.1.6 FG:**  
    Launches directly via `winewayland.drv` + `VkLayer_GE_hdr_colorspace` + `DXVK_HDR=1` (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`), includes ST.2084 PQ-tonemapped 4K HDR10 PNG capture in `crates/larp-gpu/src/capture.rs` (`--capture-screenshots`, `has_4k_evidence: true` in PortWatch Lab bundles), and feeds true simulation `title.frame_ms` + `meters` fallback (`1.0`) into `fsrfg::Prepare` to eliminate FG disocclusion shimmer.
 
-### Linux Defaults and Diagnostic Switches (`v0.6.3` base)
+### Linux Defaults and Diagnostic Switches (`RadeonVI v0.7.6`)
 
 `scripts/run-linux.sh` sources `scripts/lib/hwdetect.sh` and `scripts/lib/fsr4.sh` and sets each value below only when the variable is not already set (`${VAR:-tier}`). Override one with `VAR=value ./scripts/run-linux.sh ...`.
 
@@ -183,9 +183,12 @@ On RDNA2 dGPUs (`gc 10.3.*`), `hwdetect.sh` also enables `LARP_RT_COPY_SRV=1` an
 | `LARP_PRELOAD_NO_DEPTH` | `drawn` | Preloads pipelines drawn in earlier runs, plus bake and cull pipelines, at startup. `auto` also preloads shadow casters (more RAM, longer startup). `off` disables the preload. The old `LARP_KEEP_DRAWN_PIPELINES=0` maps to `off`. |
 | `LARP_STREAM_THIN` | `off` | Streaming-pressure texture thinning (LarpCity #5691) drops far and middle streamed textures below the title's mip choice while the card is past its memory target. `off` keeps the title's choice, which preserves 4K parity. `pool` thins only on pool refusal storms. `on` is upstream's behaviour. |
 | `LARP_HITCH_MS` | `65` | Logs frames longer than this many milliseconds by category, including pipeline waits. Use it to find what causes 0.1% lows. |
+| `LARP_QUEUE_TIMES` | unset | `1` reports CPU wall times of queue calls without GPU timestamps. Translation is included in ExecuteCommandLists. Full card timing takes precedence. |
+| `LARP_GPU_PERF` | `auto` | Holds the AMD GPU at `power_dpm_force_performance_level=high` during the run (back to `auto` on exit) via GameMode's `gpuclockctl` for `gamemode` group members. Set `0` or `off` to leave the driver default (`auto`). |
+| `LARP_SUBMIT_AHEAD` | unset (opt-in) | `1` offloads the title's queue submissions and `ExecuteCommandLists` onto a dedicated `larp-submit-ahead` thread. Leave off by default; useful for opt-in CPU-bound trials. |
 | `LARP_KEEP_GRAPHICS_PIPELINES` | unset | `base` keeps graphics pipelines resident after startup. `all` (or `1`) also keeps quad variants. Both stop at a 4 GiB memory floor. |
 | `LARP_PIPELINE_BANNER` | unset | `off` hides the pipeline-compilation banner. `startup` shows it only while startup compilation runs. |
-| `LARP_SUBMIT_AHEAD`, `LARP_OBJECT_DIRECT`, `LARP_GPU_DETILE`, `LARP_COMPACT_TEXTURES` | upstream defaults | Candidates for A/B runs only. None is a Linux default until measured. |
+| `LARP_OBJECT_DIRECT`, `LARP_GPU_DETILE`, `LARP_COMPACT_TEXTURES` | upstream defaults | Candidates for A/B runs only. None is a Linux default until measured. |
 
 Leave these at their defaults on Linux: frame warp (NVIDIA only), `LARP_DLSS_KEEP_SR` and `LARP_RR_PREWARM_SR` (DLSS only), and `LARP_ALIAS_TILED` (upstream disables it on AMD and Wine).
 
@@ -193,7 +196,7 @@ Leave these at their defaults on Linux: frame warp (NVIDIA only), `LARP_DLSS_KEE
 
 ## Prerequisites (Linux)
 
-- **GPU & Driver:** AMD RDNA 2 / RDNA 3 (16 GB VRAM recommended for 4K) with Mesa RADV (`vulkan-radeon`) and Resizable BAR enabled.
+- **GPU & Driver:** AMD RDNA 2 / RDNA 3 / RDNA 4 (RX 6000 / 7000 / 9000; 16 GB VRAM recommended for 4K) with Mesa RADV (`vulkan-radeon`) and Resizable BAR enabled.
 - **Proton:** `GE-Proton 11+` (includes `winewayland.drv` and `VkLayer_GE_hdr_colorspace` for HDR10). A stock GE-Proton release works as is. `scripts/run-linux.sh` uses its bundled vkd3d-proton and DXVK. Without `PROTON_DIR`, the script selects the newest GE-Proton by version.
 - **Native `d3dcompiler_47.dll` in the prefix** (for hardware ray tracing): see [Troubleshooting](#troubleshooting).
 - **Build Tools:** `rustup` (`x86_64-pc-windows-msvc` target), `clang`, `lld`, `llvm`, Linux `dxc` (`tools/dxc/bin/dxc`), and an MSVC/Windows SDK sysroot (`MSVC_SDK`).
@@ -220,7 +223,7 @@ Then check the setup. This command launches nothing and changes nothing:
 ```bash
 ./scripts/run-linux.sh --check
 ```
-It reports the Proton name and version, whether the prefix is initialised, and whether the prefix's `d3d12.dll` and `d3d12core.dll` are vkd3d-proton or Wine's builtin. It also reports `dxgi.dll` (DXVK), native vs builtin `d3dcompiler_47`, ReBAR, the Mesa version, `ntsync` and the FSR runtime. At each launch, the script copies the selected vkd3d-proton (`d3d12`, `d3d12core`) and Proton's DXVK `dxgi` into the prefix's `system32` when they differ. It always sets `d3d12=n;d3d12core=n`.
+It reports the Proton name and version, whether the prefix is initialised, and whether the prefix's `d3d12.dll` and `d3d12core.dll` are vkd3d-proton or Wine's builtin. It also reports `dxgi.dll` (DXVK), native vs builtin `d3dcompiler_47`, the active display mode (with a `--sdr` reminder under Wayland), hardware tier, FSR 4 mode, `LARP_GPU_PERF` eligibility, ReBAR, the Mesa version, `ntsync`, and the 3 FidelityFX SDK DLLs in `fsr/`. At each launch, the script copies the selected vkd3d-proton (`d3d12`, `d3d12core`), Proton's DXVK `dxgi`, and any native `d3dcompiler_47.dll` in `$VODKA_RUNTIME_DIR` into the prefix's `system32` when they differ. It always sets `d3d12=n;d3d12core=n`.
 
 ### 3. Launch the Native GTK4 + Libadwaita Desktop Launcher
 ```bash
@@ -244,10 +247,14 @@ The English launcher has five tabs.
 ./scripts/run-linux.sh --resolution 5120x1440 --sdr
 python3 scripts/auto-bench.py --resolution 3440x1440 --sdr --mode quality --fg off
 
-# Play 4K HDR10
-./scripts/run-linux.sh --4k --hdr
+# Play PortWatch-compliant 4K FSR Quality (1440p->4K), HW-RT on, FG and texture thinning off
+./scripts/run-linux.sh --portwatch        # add --sdr on Wayland SDR monitors
 
-# Play 4K HDR10 with MangoHud overlay (config/mangohud.conf)
+# Play 4K HDR10 (Wayland defaults to HDR10; pass --sdr on SDR monitors or set LARP_HDR=0 in linux.env)
+./scripts/run-linux.sh --4k --hdr
+./scripts/run-linux.sh --4k --sdr
+
+# Play 4K HDR10 with MangoHud overlay (config/mangohud.conf; Shift_R+F12 toggles MangoHud, F9 toggles in-engine HUD)
 ./scripts/run-linux.sh --4k --hdr --hud
 
 # Play 1440p SDR
@@ -271,8 +278,9 @@ python3 scripts/auto-bench.py --resolution 3440x1440 --sdr --mode quality --fg o
 # Automated hands-free 360° spin benchmark (with live FPS/1%/0.1% overlay)
 python3 scripts/auto-bench.py --preset portwatch-rt --hdr
 
-# In-world per-frame MangoHud log and 4K screenshots for the Labs ZIP exporter
-VODKA_LAB_RECORD=1 python3 scripts/auto-bench.py --preset portwatch-rt --portwatch-evidence
+# In-world per-frame MangoHud log and 4K screenshots for the Labs ZIP exporter (supports --hdr or --sdr)
+VODKA_LAB_RECORD=1 python3 scripts/auto-bench.py --preset portwatch-rt --portwatch-evidence --evidence-minutes 5
+VODKA_LAB_RECORD=1 python3 scripts/auto-bench.py --preset portwatch-rt --sdr --portwatch-evidence --evidence-minutes 5
 
 # Multi-run A/B benchmark harness (mean ± sd + noise test, opt-out of lab_runs.json)
 python3 scripts/ab-bench.py run --label base --runs 3 --preset portwatch-rt
@@ -288,13 +296,13 @@ python3 scripts/ab-bench.py run --label base --runs 3 --preset portwatch-rt
 
 - **First launch takes several minutes:** Initial shader translation + pipeline compilation builds `~/.cache/vodka-linux-amd/{shaders,pipelines}`. Subsequent launches start in ~12 seconds.
 - **Black screen before the main menu:** Keep `LARP_SKIP_INTRO=off` (the default). Skipping the boot movies can leave the title waiting before the menu opens.
-- **No HDR10 option:** Ensure you are running inside a Wayland session (`WAYLAND_DISPLAY` set) with HDR enabled in GNOME/KDE Display Settings and `GE-Proton 11+` (`winewayland.drv` + `hdr-colorspace`).
+- **Wayland SDR monitors & HDR10:** Under Wayland, `scripts/run-linux.sh` defaults to HDR10 (`LARP_HDR=1` + `WAYLANDDRV_FORCE_HDR=1`). On SDR monitors under Wayland, pass `--sdr` (or set `LARP_HDR=0` in `linux.env`) to avoid washed-out or over-bright output. For HDR10, ensure HDR is enabled in GNOME/KDE Display Settings and `GE-Proton 11+` (`winewayland.drv` + `hdr-colorspace`).
 - **`host device: no D3D12 device ... error=0x80004002`, `DxgiAdapter::QueryInterface: Unknown interface query 17399d75-964e-4c03-99f8-9d4fd196dd62`, then `copies back: ... WaterTarget ...; stopping` (exit code 9 or 53):** Wine's builtin `d3d12.dll` (upstream vkd3d) was loaded instead of vkd3d-proton. It asks DXVK's `dxgi` for a Wine-only interface and gets `E_NOINTERFACE`. Without a host device, nothing renders and FSR, XeSS and ray tracing all turn off. Older `run-linux.sh` versions caused this when `VKD3D_DLL_DIR` was unset: they ran Proton's `wine` directly and skipped the `proton` script, so the `d3d12=n;d3d12core=n` overrides were never set. The script now always sets those overrides and copies the selected vkd3d-proton into the prefix. A stock GE-Proton release works without `VKD3D_DLL_DIR`. VODKA now stops at startup with **exit code 112** and names the cause. If you see this message:
   - run `./scripts/run-linux.sh --check`. Both `prefix d3d12.dll` and `prefix d3d12core.dll` should be vkd3d-proton. `Wine builtin` means the launch will replace them.
   - if you set `WINEDLLOVERRIDES` yourself, it must contain `d3d12=n;d3d12core=n`. The script warns when it does not.
   - a `d3d12.dll` or `dxgi.dll` beside `vodka.exe` loads before the prefix's copy. `--check` lists it.
   - `LARP_ALLOW_NO_HOST_DEVICE=1` keeps the old behaviour of running on without a device and drawing nothing. It exists only for tests and offline tools.
-- **`host ray tracing: a pass of ours does not compile` (ray tracing off), or `--check` warns that `d3dcompiler_47` is Wine's builtin:** VODKA compiles its own compute passes at run time with `D3DCompile`. Wine's builtin `d3dcompiler_47` (vkd3d-shader in GE-Proton11-17) rejects the position-pool copy pass with `E5005: Method 'Load4' is not defined on type 'RWByteAddressBuffer'`. That turns hardware ray tracing off. Put a native, Microsoft-redistributable `d3dcompiler_47.dll` (64-bit) into the prefix's `drive_c/windows/system32` (default prefix: `~/.local/share/vodka-linux-amd/proton_compat/pfx`). The script already loads it native-first (`d3dcompiler_47=n,b`). Legal sources:
+- **`host ray tracing: a pass of ours does not compile` (ray tracing off), or `--check` reports that `d3dcompiler_47` is Wine's builtin:** VODKA compiles its own compute passes at run time with `D3DCompile`. Wine's builtin `d3dcompiler_47` (vkd3d-shader in GE-Proton11-17) rejects the original position-pool copy pass with `E5005: Method 'Load4' is not defined on type 'RWByteAddressBuffer'`. On RDNA 2 dGPUs, `hwdetect.sh` enables `LARP_RT_COPY_SRV=1` by default so host ray tracing stays on even with Wine's builtin; on other GPUs, host ray tracing turns off unless a native 64-bit Microsoft `d3dcompiler_47.dll` is present. Place a native `d3dcompiler_47.dll` in `$VODKA_RUNTIME_DIR` (recommended — `scripts/run-linux.sh` auto-syncs it into the prefix's `drive_c/windows/system32` on launch, including fresh prefixes), beside `vodka.exe`, or directly inside `drive_c/windows/system32` (default prefix: `~/.local/share/vodka-linux-amd/proton_compat/pfx`). The script loads it native-first (`d3dcompiler_47=n,b`). Legal sources:
   - the Windows SDK, which installs it as a redistributable under `Redist/D3D/x64/d3dcompiler_47.dll`;
   - `winetricks`, which downloads Microsoft's redistributable package: `WINEPREFIX=<prefix> WINE="$PROTON_DIR/files/bin/wine" WINESERVER="$PROTON_DIR/files/bin/wineserver" winetricks -q d3dcompiler_47`;
   - the copy in `C:\Windows\System32` of a Windows 10/11 installation you are licensed for.
@@ -308,7 +316,7 @@ python3 scripts/ab-bench.py run --label base --runs 3 --preset portwatch-rt
 
 This fork ([`Andbal23/RadeonVI`](https://github.com/Andbal23/RadeonVI)) is licensed under **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**. See [LICENSE](LICENSE).
 
-- **GPLv3 §5(a) modification notice:** This Linux + AMD edition modifies upstream [`skuza-oss/vodka`](https://github.com/skuza-oss/vodka) (`v0.6.3`, modified 2026) with dual-heap (`1M`/`2M`) replacement HLSL compilation, RDNA 2 native float lowering and RADV-safe shader optimization, native Wayland HDR10 and PQ-tonemapped capture, Linux cross-compilation and launch scripts, a GTK4 + Libadwaita launcher with sanitized PortWatch Labs bundle export, and automated `/dev/uinput` benchmarking.
+- **GPLv3 §5(a) modification notice:** This Linux + AMD edition modifies upstream [`skuza-oss/vodka`](https://github.com/skuza-oss/vodka) (`v0.7.0`, modified 2026) with dual-heap (`1M`/`2M`) replacement HLSL compilation, RDNA 2 native float lowering and RADV-safe shader optimization, native Wayland HDR10 and PQ-tonemapped capture, Linux cross-compilation and launch scripts, a GTK4 + Libadwaita launcher with sanitized PortWatch Labs bundle export, and automated `/dev/uinput` benchmarking.
 - **GPLv3 §6 corresponding source:** Any binary distribution of this fork must be accompanied by equivalent access to the complete corresponding source code for that exact build, including build scripts, replacement HLSL sources, and launcher sources.
 - **No game files:** This repository contains no original game files, executables, assets, saves, or proprietary SDK binaries.
 

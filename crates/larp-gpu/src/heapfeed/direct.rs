@@ -53,12 +53,14 @@
 //! architectures keep the `SeqCst` fence.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release, Ordering::SeqCst};
 
 /// Bytes of a stripe: the heap's title range is cut into stripes of this
-/// size from address 0. 4 KiB avoids false-sharing collisions on small
-/// ~175-byte queued ranges in dense scenes (~680 KiB of marks for a 174 MiB heap).
-const SPAN: usize = 4 << 10;
+/// size from address 0. 1 KiB cuts false-sharing CopyPending cascades on
+/// small ~128-byte ranges in dense scenes (~2.8 MiB of packed marks for a
+/// 174 MiB heap, fitting `copy` and `direct` in one cache line). The order of
+/// the writes themselves is kept by coarser pieces ([`ORDER_SPAN`]).
+const SPAN: usize = 1 << 10;
 
 /// `LARP_HEAP_DIRECT=1` (opt-in, default off): whether the fed heap is requested
 /// in CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`). Hosts without GPU
@@ -100,10 +102,17 @@ pub(super) enum Verdict {
     InFlight,
 }
 
+/// The two marks of a single stripe, packed into 16 bytes so `Marks::check`
+/// touches one cache line instead of two disjoint arrays.
+#[repr(C)]
+struct StripeMark {
+    copy: AtomicU64,
+    direct: AtomicU64,
+}
+
 /// The two marks of every stripe of the heap.
 struct Marks {
-    copy: Box<[AtomicU64]>,
-    direct: Box<[AtomicU64]>,
+    stripes: Box<[StripeMark]>,
 }
 
 fn stripes_of(from: usize, to: usize) -> std::ops::RangeInclusive<usize> {
@@ -116,8 +125,9 @@ impl Marks {
     fn new(heap_len: usize) -> Marks {
         let stripes = heap_len.div_ceil(SPAN);
         Marks {
-            copy: (0..stripes).map(|_| AtomicU64::new(PENDING)).collect(),
-            direct: (0..stripes).map(|_| AtomicU64::new(0)).collect(),
+            stripes: (0..stripes)
+                .map(|_| StripeMark { copy: AtomicU64::new(PENDING), direct: AtomicU64::new(0) })
+                .collect(),
         }
     }
 
@@ -126,15 +136,15 @@ impl Marks {
     fn check(&self, from: usize, to: usize, finished: u64, cut: u64) -> Verdict {
         let mut verdict = Verdict::InPlace;
         for s in stripes_of(from, to) {
-            // Queued copies take priority. Avoid touching the second mark
-            // array for pending stripes, or after a direct conflict when
-            // only a pending copy can still change the verdict.
-            let Some(c) = self.copy.get(s) else { return Verdict::CopyPending };
-            let c = c.load(Relaxed);
+            // Queued copies take priority. Avoid touching the direct mark
+            // for pending stripes, or after a direct conflict when only a
+            // pending copy can still change the verdict.
+            let Some(m) = self.stripes.get(s) else { return Verdict::CopyPending };
+            let c = m.copy.load(Relaxed);
             if c > finished {
                 return Verdict::CopyPending;
             }
-            if verdict == Verdict::InPlace && !may_write(c, self.direct[s].load(Relaxed), finished, cut) {
+            if verdict == Verdict::InPlace && !may_write(c, m.direct.load(Relaxed), finished, cut) {
                 verdict = Verdict::InFlight;
             }
         }
@@ -145,12 +155,12 @@ impl Marks {
     /// next one is the first to see it.
     fn wrote(&self, from: usize, to: usize, cut: u64) {
         for s in stripes_of(from, to) {
-            if let Some(d) = self.direct.get(s) {
+            if let Some(m) = self.stripes.get(s) {
                 // Feed::put is the only writer. The feed lock
                 // serializes it with cut_locked, and CUT never decreases.
                 // Repeated writes in a cut need no locked read-modify-write.
-                debug_assert!(d.load(Relaxed) <= cut + 1);
-                d.store(cut + 1, Relaxed);
+                debug_assert!(m.direct.load(Relaxed) <= cut + 1);
+                m.direct.store(cut + 1, Relaxed);
             }
         }
     }
@@ -158,8 +168,8 @@ impl Marks {
     /// `[from, to)` queued for a copy: pending until a cut takes it.
     fn queued(&self, from: usize, to: usize) {
         for s in stripes_of(from, to) {
-            if let Some(c) = self.copy.get(s) {
-                c.store(PENDING, Relaxed);
+            if let Some(m) = self.stripes.get(s) {
+                m.copy.store(PENDING, Relaxed);
             }
         }
     }
@@ -170,8 +180,8 @@ impl Marks {
     fn sent(&self, ranges: impl Iterator<Item = (u64, u64)>, number: u64) {
         for (at, len) in ranges.filter(|&(_, len)| len > 0) {
             for s in stripes_of(at as usize, (at + len) as usize) {
-                if let Some(c) = self.copy.get(s) {
-                    c.store(number, Relaxed);
+                if let Some(m) = self.stripes.get(s) {
+                    m.copy.store(number, Relaxed);
                 }
             }
         }
@@ -193,13 +203,199 @@ static CUT: AtomicU64 = AtomicU64::new(0);
 /// every write falls back to its queued copy instead.
 static EXECUTED: AtomicU64 = AtomicU64::new(0);
 
-/// Serializes the card-buffer memcpys of writes decided in place, in
-/// announcement order. P1 (#5707): concurrent `written` calls otherwise race
-/// each other's write-combining stores over overlapping ranges. Taken while
-/// the feed's lock is still held (so memcpy order matches decision order)
-/// and released after the bytes land and drain; never the reverse order
-/// (the feed's lock is never acquired while this is held).
-static WRITE_ORDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Number of independent write-order buckets ([`OrderMask`]'s width).
+const WRITE_BUCKETS: usize = 64;
+
+/// Bytes of heap one write-order bucket stands for before the buckets wrap:
+/// a mark's [`SPAN`]. Measured on the heavy scene (`LARP_HEAP_DIRECT_STATS=1`,
+/// 2026-12-14): writes in place crowd together, so coarser pieces (64 KiB,
+/// 256 buckets) made six times as many of them wait for one another and cost
+/// a quarter of the frame rate; 1024 buckets at this size cut the waits by a
+/// quarter with no change in frame rate that one run each could show. Left
+/// as it was.
+const ORDER_SPAN: usize = SPAN;
+
+/// The write-order buckets a batch of writes in place touches.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(super) struct OrderMask([u64; WRITE_BUCKETS / 64]);
+
+impl OrderMask {
+    const ALL: OrderMask = OrderMask([u64::MAX; WRITE_BUCKETS / 64]);
+
+    /// Adds the buckets of heap-relative bytes `[from, to)`.
+    #[inline]
+    pub(super) fn add(&mut self, from: usize, to: usize) {
+        if from >= to {
+            return;
+        }
+        let first = from / ORDER_SPAN;
+        let last = (to - 1) / ORDER_SPAN;
+        if last - first >= WRITE_BUCKETS - 1 {
+            *self = Self::ALL;
+            return;
+        }
+        for piece in first..=last {
+            let bucket = piece & (WRITE_BUCKETS - 1);
+            self.0[bucket / 64] |= 1u64 << (bucket % 64);
+        }
+    }
+
+    /// The buckets, lowest first.
+    fn buckets(self) -> impl Iterator<Item = usize> {
+        self.0.into_iter().enumerate().flat_map(|(word, mut bits)| {
+            std::iter::from_fn(move || {
+                (bits != 0).then(|| {
+                    let bit = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    word * 64 + bit
+                })
+            })
+        })
+    }
+}
+
+/// One cache-line-aligned ticket bucket for serializing overlapping card-buffer
+/// writes without blocking inside the feed lock (`FEED -> WRITE_ORDER` convoy).
+///
+/// Tickets are reserved non-blockingly while `FEED` is held, establishing a
+/// strict global total order across all touched buckets (Wait-for graph is a
+/// DAG, so multi-bucket reservations cannot deadlock). Ranges in different
+/// buckets copy to GPU_UPLOAD memory in parallel; overlapping ranges share at
+/// least one [`ORDER_SPAN`] piece and therefore wait on the common bucket's
+/// `done` counter until the earlier writer has drained its WC stores
+/// (`SFENCE`).
+#[repr(align(64))]
+struct WriteBucket {
+    next: AtomicU64,
+    done: AtomicU64,
+}
+
+impl WriteBucket {
+    const fn new() -> Self {
+        Self { next: AtomicU64::new(0), done: AtomicU64::new(0) }
+    }
+}
+
+static WRITE_ORDER_BUCKETS: [WriteBucket; WRITE_BUCKETS] = [const { WriteBucket::new() }; WRITE_BUCKETS];
+
+/// Waiters past their spins and yields, asleep until woken ([`sleep_until`]).
+static SLEEPERS: AtomicU64 = AtomicU64::new(0);
+/// What the sleepers sleep on. A leaf lock: nothing is taken while it is
+/// held, and what a sleeper waits for is read from atomics alone.
+static WAKE: (std::sync::Mutex<()>, std::sync::Condvar) = (std::sync::Mutex::new(()), std::sync::Condvar::new());
+
+/// Sleeps until `ready`, woken by [`wake_sleepers`] after whatever makes it
+/// so was stored. In place of sleeping a millisecond at a time: the wait
+/// ends when the write it waits for does, and a writer that waits for its
+/// turn no longer keeps the writers behind it, and the cut behind them,
+/// waiting for the rest of its millisecond. The millisecond stays as the
+/// longest one wait goes without looking again.
+///
+/// No wake is lost: the sleeper counts itself before it looks (`SeqCst`),
+/// the waker stores before it reads the count (`SeqCst`), so one of the two
+/// sees the other; a waker that sees a sleeper takes the lock the sleeper
+/// looks under, so it notifies after the sleeper has either seen the store
+/// or begun to wait.
+#[cold]
+fn sleep_until(ready: impl Fn() -> bool) {
+    SLEEPERS.fetch_add(1, SeqCst);
+    let mut held = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+    while !ready() {
+        held = WAKE
+            .1
+            .wait_timeout(held, std::time::Duration::from_millis(1))
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
+    drop(held);
+    SLEEPERS.fetch_sub(1, SeqCst);
+}
+
+/// Wakes the sleepers, after a store one of them may wait for (`SeqCst`).
+/// One load when nobody sleeps.
+#[inline]
+fn wake_sleepers() {
+    if SLEEPERS.load(SeqCst) != 0 {
+        wake_sleepers_slow();
+    }
+}
+
+#[cold]
+fn wake_sleepers_slow() {
+    let _held = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+    WAKE.1.notify_all();
+}
+
+/// Ticket reservations for one in-place write batch. Reserved non-blockingly
+/// under `FEED`, waited on and released outside `FEED`.
+pub(super) struct WriteTickets {
+    tickets: smallvec::SmallVec<[(u16, u64); 4]>,
+    waited: bool,
+    released: bool,
+}
+
+impl WriteTickets {
+    /// Wait until every earlier write touching any bucket in this reservation
+    /// has drained its write-combining stores.
+    pub(super) fn wait(&mut self) {
+        if self.waited {
+            return;
+        }
+        for &(bucket, ticket) in &self.tickets {
+            let done = &WRITE_ORDER_BUCKETS[bucket as usize].done;
+            if done.load(Acquire) == ticket {
+                continue;
+            }
+            let began = stats().then(stat_now);
+            let (mut yielded, mut slept) = (false, false);
+            let mut spins = 0u32;
+            while done.load(Acquire) != ticket {
+                if spins < 2_000 {
+                    spins += 1;
+                    std::hint::spin_loop();
+                } else if spins < 2_256 {
+                    spins += 1;
+                    yielded = true;
+                    std::thread::yield_now();
+                } else {
+                    slept = true;
+                    sleep_until(|| done.load(SeqCst) == ticket);
+                }
+            }
+            if let Some(began) = began {
+                let ns = stat_now() - began;
+                STATS[S_TURN_WAITS].fetch_add(1, Relaxed);
+                STATS[S_TURN_NS].fetch_add(ns, Relaxed);
+                STATS[S_TURN_MAX].fetch_max(ns, Relaxed);
+                STATS[S_TURN_YIELDED].fetch_add(yielded as u64, Relaxed);
+                STATS[S_TURN_SLEPT].fetch_add(slept as u64, Relaxed);
+            }
+        }
+        self.waited = true;
+    }
+
+    fn release_now(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        for &(bucket, ticket) in &self.tickets {
+            WRITE_ORDER_BUCKETS[bucket as usize].done.store(ticket + 1, SeqCst);
+        }
+        wake_sleepers();
+    }
+}
+
+impl Drop for WriteTickets {
+    fn drop(&mut self) {
+        if !self.released {
+            if !self.waited {
+                self.wait();
+            }
+            self.release_now();
+        }
+    }
+}
 
 /// Raised at each cut, under the feed's lock; writes in place decided under
 /// it are counted in [`WRITING`] by its parity until their bytes are written.
@@ -209,6 +405,40 @@ static WRITING: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Writes in place and bytes; announcements queued instead because of a
 /// mark (copy pending, submission in flight) and bytes; since the last line.
 static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// `LARP_HEAP_DIRECT_STATS=1` (diagnostic, default off): the meter's second
+/// line. Why an announcement was queued for a submission in flight (the
+/// post-cut window against a stripe's mark), how long the window stays open
+/// and where (the cut's wait for the bytes of writes in place), and how
+/// often a write in place waited for its turn. Read once.
+pub(super) fn stats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_HEAP_DIRECT_STATS").is_ok_and(|v| v.trim() == "1"))
+}
+
+const S_POST_CUT: usize = 0;
+const S_WINDOWS: usize = 1;
+const S_WINDOW_NS: usize = 2;
+const S_WINDOW_MAX: usize = 3;
+const S_CUT_WAIT_NS: usize = 4;
+const S_CUT_WAIT_MAX: usize = 5;
+const S_CUT_YIELDED: usize = 6;
+const S_CUT_SLEPT: usize = 7;
+const S_TURN_WAITS: usize = 8;
+const S_TURN_NS: usize = 9;
+const S_TURN_YIELDED: usize = 10;
+const S_TURN_SLEPT: usize = 11;
+const S_ALL_BUCKETS: usize = 12;
+const S_TURN_MAX: usize = 13;
+const S_POST_CUT_BYTES: usize = 14;
+static STATS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+/// When the newest cut began, in nanoseconds of [`stat_now`] (0: none open).
+static CUT_AT: AtomicU64 = AtomicU64::new(0);
+
+fn stat_now() -> u64 {
+    static T0: OnceLock<std::time::Instant> = OnceLock::new();
+    T0.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64 + 1
+}
 
 /// Whether writes in place are in use (the heap is in card memory the CPU
 /// maps and was filled): one load.
@@ -234,6 +464,10 @@ pub(super) fn verdict(from: usize, to: usize) -> Verdict {
     let Some(m) = MARKS.get() else { return Verdict::CopyPending };
     // A write after a cut could land ahead of that submission's reads.
     if post_cut() {
+        if stats() {
+            STATS[S_POST_CUT].fetch_add(1, Relaxed);
+            STATS[S_POST_CUT_BYTES].fetch_add((to - from) as u64, Relaxed);
+        }
         return Verdict::InFlight;
     }
     m.check(from, to, crate::host::finished(), CUT.load(Relaxed))
@@ -287,12 +521,10 @@ pub(super) fn writing(n: usize) -> u64 {
     epoch
 }
 
-/// The `n` writes of `epoch` ([`writing`]) have their bytes in the card
-/// buffer. The fence drains the processor's write-combining buffers first:
-/// an `SFENCE` on x86-64 (cheaper than a full `SeqCst` fence, and enough:
-/// only the CPU's WC stores must land before the GPU is told), a `SeqCst`
-/// fence elsewhere.
-pub(super) fn written(epoch: u64, n: usize) {
+/// Drains CPU write-combining stores so bytes land in VRAM before later
+/// writers or the GPU read them.
+#[inline]
+fn wc_drain_fence() {
     #[cfg(target_arch = "x86_64")]
     // SAFETY: `SFENCE` only orders the CPU's own stores; no memory is
     // touched.
@@ -301,7 +533,26 @@ pub(super) fn written(epoch: u64, n: usize) {
     };
     #[cfg(not(target_arch = "x86_64"))]
     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-    WRITING[(epoch & 1) as usize].fetch_sub(n as u64, Release);
+}
+
+/// The `n` writes of `epoch` ([`writing`]) have their bytes in the card
+/// buffer. The fence drains the processor's write-combining buffers first:
+/// an `SFENCE` on x86-64 (cheaper than a full `SeqCst` fence, and enough:
+/// only the CPU's WC stores must land before the GPU is told), a `SeqCst`
+/// fence elsewhere.
+pub(super) fn written(epoch: u64, n: usize) {
+    wc_drain_fence();
+    WRITING[(epoch & 1) as usize].fetch_sub(n as u64, SeqCst);
+    wake_sleepers();
+}
+
+/// Finishes a ticket-ordered in-place heap write batch with a single WC drain
+/// fence, releases its bucket tickets so waiting overlapping writers can start,
+/// and retires the `n` writes from `epoch`.
+pub(super) fn finish_write(mut tickets: WriteTickets, epoch: u64, n: usize) {
+    wc_drain_fence();
+    WRITING[(epoch & 1) as usize].fetch_sub(n as u64, SeqCst);
+    tickets.release_now();
 }
 
 /// Submission `number` is past its last take of the feed's copies, under the
@@ -311,6 +562,9 @@ pub(super) fn written(epoch: u64, n: usize) {
 /// is first seen by the next one. The epoch whose writes the cut waits for
 /// ([`wait_written`]).
 pub(super) fn cut_locked(number: u64) -> u64 {
+    if stats() {
+        CUT_AT.store(stat_now(), Relaxed);
+    }
     CUT.fetch_max(number, Relaxed);
     EPOCH.fetch_add(1, Relaxed)
 }
@@ -326,6 +580,15 @@ pub(super) fn cut_now() -> u64 {
 /// `Host::submit`); `fetch_max` so a stale fire can never move it back.
 pub(super) fn executed(number: u64) {
     EXECUTED.fetch_max(number, Relaxed);
+    if stats() {
+        let at = CUT_AT.swap(0, Relaxed);
+        if at != 0 {
+            let ns = stat_now() - at;
+            STATS[S_WINDOWS].fetch_add(1, Relaxed);
+            STATS[S_WINDOW_NS].fetch_add(ns, Relaxed);
+            STATS[S_WINDOW_MAX].fetch_max(ns, Relaxed);
+        }
+    }
 }
 
 /// The cut's second epoch bump, for object-direct closes: call while holding
@@ -337,11 +600,20 @@ pub(super) fn bump_epoch_locked() -> u64 {
     EPOCH.fetch_add(1, Relaxed)
 }
 
-/// The card-buffer memcpy order of writes decided in place (P1, #5707):
-/// take while the feed's lock is still held, hold across the bytes landing
-/// and draining. Never acquire the feed's lock while this is held.
-pub(super) fn write_order() -> std::sync::MutexGuard<'static, ()> {
-    WRITE_ORDER.lock().unwrap_or_else(|e| e.into_inner())
+/// Reserves non-blocking per-bucket tickets for an in-place write batch whose
+/// heap-relative bytes cover `mask` ([`OrderMask::add`]). Must be called while
+/// the feed's lock is held so ticket order matches decision order without ever
+/// blocking inside the feed lock.
+pub(super) fn reserve_write_order(mask: OrderMask) -> WriteTickets {
+    let mut tickets = smallvec::SmallVec::new();
+    if mask == OrderMask::ALL && stats() {
+        STATS[S_ALL_BUCKETS].fetch_add(1, Relaxed);
+    }
+    for bucket in mask.buckets() {
+        let ticket = WRITE_ORDER_BUCKETS[bucket].next.fetch_add(1, Relaxed);
+        tickets.push((bucket as u16, ticket));
+    }
+    WriteTickets { tickets, waited: false, released: false }
 }
 
 /// Waits until the writes in place of `epoch` (decided before its cut) have
@@ -350,9 +622,25 @@ pub(super) fn write_order() -> std::sync::MutexGuard<'static, ()> {
 /// not held.
 pub(super) fn wait_written(epoch: u64) {
     let writing = &WRITING[(epoch & 1) as usize];
+    if writing.load(Acquire) == 0 {
+        return;
+    }
+    let began = stats().then(stat_now);
+    let (yielded, slept) = wait_written_slow(writing);
+    if let Some(began) = began {
+        let ns = stat_now() - began;
+        STATS[S_CUT_WAIT_NS].fetch_add(ns, Relaxed);
+        STATS[S_CUT_WAIT_MAX].fetch_max(ns, Relaxed);
+        STATS[S_CUT_YIELDED].fetch_add(yielded as u64, Relaxed);
+        STATS[S_CUT_SLEPT].fetch_add(slept as u64, Relaxed);
+    }
+}
+
+/// [`wait_written`] past its first look; whether it yielded and slept.
+fn wait_written_slow(writing: &AtomicU64) -> (bool, bool) {
     for _ in 0..2_000 {
         if writing.load(Acquire) == 0 {
-            return;
+            return (false, false);
         }
         std::hint::spin_loop();
     }
@@ -362,9 +650,11 @@ pub(super) fn wait_written(epoch: u64) {
             yields += 1;
             std::thread::yield_now();
         } else {
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            sleep_until(|| writing.load(SeqCst) == 0);
+            return (true, true);
         }
     }
+    (true, false)
 }
 
 /// The meter's line (`heapfeed::line`), when in use.
@@ -386,6 +676,32 @@ pub(super) fn line(frames: f64) {
         c[5] as f64 / 1e6 / frames,
         if all == 0 { 0.0 } else { 100.0 * c[0] as f64 / all as f64 },
     );
+    if stats() {
+        let s: [u64; 15] = std::array::from_fn(|i| STATS[i].swap(0, Relaxed));
+        let ms = |ns: u64| ns as f64 / 1e6;
+        tracing::info!(
+            "the fed graphics heap, why queued and what waited (LARP_HEAP_DIRECT_STATS=1) per frame: \
+             in_flight_by_window={:.1} ({:.3} MB) in_flight_by_stripe={:.1}; windows={:.2} window_ms={:.3} window_max_ms={:.3}; \
+             cut_wait_ms={:.3} cut_wait_max_ms={:.3} cut_yielded={:.2} cut_slept={:.2}; \
+             turn_waits={:.1} turn_wait_ms={:.3} turn_wait_max_ms={:.3} turn_yielded={:.2} turn_slept={:.2} all_buckets={:.1}",
+            s[S_POST_CUT] as f64 / frames,
+            s[S_POST_CUT_BYTES] as f64 / 1e6 / frames,
+            c[4].saturating_sub(s[S_POST_CUT]) as f64 / frames,
+            s[S_WINDOWS] as f64 / frames,
+            ms(s[S_WINDOW_NS]) / frames,
+            ms(s[S_WINDOW_MAX]),
+            ms(s[S_CUT_WAIT_NS]) / frames,
+            ms(s[S_CUT_WAIT_MAX]),
+            s[S_CUT_YIELDED] as f64 / frames,
+            s[S_CUT_SLEPT] as f64 / frames,
+            s[S_TURN_WAITS] as f64 / frames,
+            ms(s[S_TURN_NS]) / frames,
+            ms(s[S_TURN_MAX]),
+            s[S_TURN_YIELDED] as f64 / frames,
+            s[S_TURN_SLEPT] as f64 / frames,
+            s[S_ALL_BUCKETS] as f64 / frames,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -519,7 +835,7 @@ mod tests {
                 }
                 _ => {
                     m.wrote(0, 8, cut);
-                    waiting.push((m.direct[0].load(std::sync::atomic::Ordering::Relaxed), line.front().copied()));
+                    waiting.push((m.stripes[0].direct.load(std::sync::atomic::Ordering::Relaxed), line.front().copied()));
                 }
             }
         }
@@ -559,5 +875,167 @@ mod tests {
         // Leave no trace: close the second cut's window again.
         super::executed(super::CUT.load(Relaxed));
         assert!(!super::post_cut());
+    }
+
+    fn order(from: usize, to: usize) -> super::OrderMask {
+        let mut m = super::OrderMask::default();
+        m.add(from, to);
+        m
+    }
+
+    fn of(buckets: &[usize]) -> super::OrderMask {
+        let mut m = super::OrderMask::default();
+        for &b in buckets {
+            m.0[b / 64] |= 1u64 << (b % 64);
+        }
+        m
+    }
+
+    #[test]
+    fn order_mask_covers_exact_pieces_and_saturates_wide_ranges() {
+        use super::{ORDER_SPAN, OrderMask, WRITE_BUCKETS};
+        assert_eq!(order(100, 100), OrderMask::default());
+        assert_eq!(order(0, 1), of(&[0]));
+        assert_eq!(order(0, ORDER_SPAN), of(&[0]));
+        assert_eq!(order(ORDER_SPAN - 1, ORDER_SPAN + 1), of(&[0, 1]));
+        // Wrap-around from the last bucket to bucket 0.
+        let last = WRITE_BUCKETS - 1;
+        assert_eq!(order(last * ORDER_SPAN + 10, WRITE_BUCKETS * ORDER_SPAN + 10), of(&[last, 0]));
+        // One piece short of them all: every bucket but one.
+        let almost = order(5 * ORDER_SPAN, (WRITE_BUCKETS + 4) * ORDER_SPAN);
+        assert_eq!(almost.buckets().count(), WRITE_BUCKETS - 1);
+        assert!(almost.buckets().all(|b| b != 4));
+        // As many pieces as buckets, or more: all of them.
+        assert_eq!(order(0, WRITE_BUCKETS * ORDER_SPAN), OrderMask::ALL);
+        assert_eq!(order(17 * ORDER_SPAN, 3000 * ORDER_SPAN), OrderMask::ALL);
+        assert_eq!(OrderMask::ALL.buckets().count(), WRITE_BUCKETS);
+        // A batch's ranges add up, and the buckets come lowest first.
+        let mut batch = order(3 * ORDER_SPAN, 3 * ORDER_SPAN + 8);
+        batch.add(40 * ORDER_SPAN, 41 * ORDER_SPAN + 1);
+        assert_eq!(batch.buckets().collect::<Vec<_>>(), [3, 40, 41]);
+    }
+
+    #[test]
+    fn overlapping_writes_always_share_a_bucket() {
+        // Whatever their sizes and wherever they sit, two ranges with a byte
+        // in common have a bucket in common: the order between them holds.
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % below as u64) as usize
+        };
+        for _ in 0..20_000 {
+            let a = next(170 << 20);
+            let a_big = next(4) == 0;
+            let a_len = 1 + next(if a_big { 2 << 20 } else { 6 * 1024 });
+            // A second range that starts inside the first.
+            let b = a + next(a_len);
+            let b_big = next(4) == 0;
+            let b_len = 1 + next(if b_big { 2 << 20 } else { 6 * 1024 });
+            let (x, y) = (order(a, a + a_len), order(b, b + b_len));
+            assert!(x.0.iter().zip(y.0).any(|(p, q)| p & q != 0), "{a:#x}+{a_len:#x} {b:#x}+{b_len:#x}");
+        }
+    }
+
+    #[test]
+    fn a_sleeping_waiter_is_woken_by_the_write_it_waits_for() {
+        // A writer holds bucket 20 long enough for the one behind it to go
+        // to sleep; the release wakes it, and it never runs ahead.
+        let mut first = super::reserve_write_order(of(&[20]));
+        first.wait();
+        let mut second = super::reserve_write_order(of(&[20]));
+        let released = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let behind = s.spawn(|| {
+                second.wait();
+                let after = released.load(std::sync::atomic::Ordering::SeqCst);
+                drop(second);
+                after
+            });
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            released.store(true, std::sync::atomic::Ordering::SeqCst);
+            drop(first);
+            assert!(behind.join().unwrap(), "the second write ran before the first was released");
+        });
+        // The cut's wait likewise: asleep until the epoch's bytes are written.
+        let epoch = super::EPOCH.load(super::SeqCst) & 1;
+        let writing = &super::WRITING[epoch as usize];
+        writing.fetch_add(1, super::SeqCst);
+        std::thread::scope(|s| {
+            let cut = s.spawn(|| super::wait_written_slow(writing));
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            writing.fetch_sub(1, super::SeqCst);
+            super::wake_sleepers();
+            let (yielded, slept) = cut.join().unwrap();
+            assert!(yielded && slept);
+        });
+        assert_eq!(writing.load(super::SeqCst), 0);
+    }
+
+    #[test]
+    fn striped_write_tickets_order_overlaps_and_parallelize_disjoint_buckets() {
+        use std::sync::{Arc, Barrier, Mutex};
+        // Serialized reservation (as under FEED) ensures overlapping multi-bucket
+        // writes execute strictly in reservation order without deadlock.
+        let reserve_lock = Arc::new(Mutex::new(()));
+        let log = Arc::new(Mutex::new(Vec::<(usize, usize)>::new()));
+        let barrier = Arc::new(Barrier::new(4));
+
+        // 4 threads reserve overlapping pairs forming a cycle of buckets:
+        // (0,1), (1,2), (2,3), (3,0). Strict reservation order breaks any cycle.
+        let pairs = [(0usize, 1usize), (1, 2), (2, 3), (3, 0)];
+        let reserved_order = Arc::new(Mutex::new(Vec::<usize>::new()));
+        std::thread::scope(|s| {
+            for (tid, (a, b)) in pairs.into_iter().enumerate() {
+                let reserve_lock = Arc::clone(&reserve_lock);
+                let log = Arc::clone(&log);
+                let reserved_order = Arc::clone(&reserved_order);
+                let barrier = Arc::clone(&barrier);
+                s.spawn(move || {
+                    let mask = of(&[a, b]);
+                    let mut tickets = {
+                        let _g = reserve_lock.lock().unwrap();
+                        reserved_order.lock().unwrap().push(tid);
+                        super::reserve_write_order(mask)
+                    };
+                    // All 4 threads release the reserve lock before anyone waits!
+                    barrier.wait();
+                    tickets.wait();
+                    log.lock().unwrap().push((tid, 1));
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    log.lock().unwrap().push((tid, 2));
+                    drop(tickets);
+                });
+            }
+        });
+        let order = reserved_order.lock().unwrap();
+        let events = log.lock().unwrap();
+        // Adjacent overlapping threads in reservation order never interleave their copies.
+        for pair in order.windows(2) {
+            let first_end = events.iter().position(|&e| e == (pair[0], 2)).unwrap();
+            let second_start = events.iter().position(|&e| e == (pair[1], 1)).unwrap();
+            let (a0, b0) = pairs[pair[0]];
+            let (a1, b1) = pairs[pair[1]];
+            if a0 == a1 || a0 == b1 || b0 == a1 || b0 == b1 {
+                assert!(first_end < second_start, "overlapping writes interleaved: {order:?} {events:?}");
+            }
+        }
+
+        // Disjoint buckets (10 and 42) run in parallel while bucket 10 is held.
+        let mut hold = super::reserve_write_order(of(&[10]));
+        hold.wait();
+        let disjoint_done = std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut t = super::reserve_write_order(of(&[42]));
+                t.wait();
+                true
+            })
+            .join()
+            .unwrap()
+        });
+        assert!(disjoint_done);
+        drop(hold);
     }
 }

@@ -119,15 +119,42 @@ std::arch::global_asm!(
     "dec rcx",
     "jnz 1b",
     "5:",
-    "vzeroupper",
+    "test r8b, 16",
+    "jz 2f",
+    "vmovdqu xmm0, xmmword ptr [rsi]",
+    "vmovdqu xmmword ptr [rdi], xmm0",
+    "add rsi, 16",
+    "add rdi, 16",
     "2:",
-    "mov rcx, r8",
-    "and rcx, 31",
-    "shr rcx, 3",
-    "rep movsq",
-    "mov rcx, r8",
-    "and rcx, 7",
-    "rep movsb",
+    "vzeroupper",
+    "test r8b, 15",
+    "jz 6f",
+    "test r8b, 8",
+    "jz 7f",
+    "mov rax, qword ptr [rsi]",
+    "mov qword ptr [rdi], rax",
+    "add rsi, 8",
+    "add rdi, 8",
+    "7:",
+    "test r8b, 4",
+    "jz 8f",
+    "mov eax, dword ptr [rsi]",
+    "mov dword ptr [rdi], eax",
+    "add rsi, 4",
+    "add rdi, 4",
+    "8:",
+    "test r8b, 2",
+    "jz 9f",
+    "mov ax, word ptr [rsi]",
+    "mov word ptr [rdi], ax",
+    "add rsi, 2",
+    "add rdi, 2",
+    "9:",
+    "test r8b, 1",
+    "jz 6f",
+    "mov al, byte ptr [rsi]",
+    "mov byte ptr [rdi], al",
+    "6:",
     ".globl larp_read_in_place_avx2_end",
     "larp_read_in_place_avx2_end:",
     "xor eax, eax",
@@ -470,5 +497,120 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     {
         let _ = (src, dst, len);
         false
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    fn verify_copy(
+        copy_fn: unsafe extern "C" fn(*mut u8, *const u8, usize) -> u32,
+        src_off: usize,
+        dst_off: usize,
+        len: usize,
+    ) {
+        let mut src = vec![0u8; 512];
+        for (i, b) in src.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(37).wrapping_add(13)) as u8;
+        }
+        let mut dst = vec![0xAAu8; 512];
+        let rc = unsafe { copy_fn(dst.as_mut_ptr().add(dst_off), src.as_ptr().add(src_off), len) };
+        assert_eq!(rc, 0, "copy failed for len={len} src_off={src_off} dst_off={dst_off}");
+        assert!(
+            dst[..dst_off].iter().all(|&b| b == 0xAA),
+            "underrun for len={len} src_off={src_off} dst_off={dst_off}"
+        );
+        assert_eq!(
+            &dst[dst_off..dst_off + len],
+            &src[src_off..src_off + len],
+            "mismatch for len={len} src_off={src_off} dst_off={dst_off}"
+        );
+        assert!(
+            dst[dst_off + len..].iter().all(|&b| b == 0xAA),
+            "overrun for len={len} src_off={src_off} dst_off={dst_off}"
+        );
+    }
+
+    #[test]
+    fn copy_routines_cover_zero_to_160_and_misaligned_offsets() {
+        let offsets = [0usize, 1, 3, 7, 15, 16, 17, 31];
+        let mut lengths: Vec<usize> = (0..=160).collect();
+        lengths.extend([191, 192, 193, 255, 256, 257, 300]);
+        let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
+
+        for &len in &lengths {
+            for &src_off in &offsets {
+                for &dst_off in &offsets {
+                    verify_copy(larp_read_in_place, src_off, dst_off, len);
+                    if has_avx2 {
+                        verify_copy(larp_read_in_place_avx2, src_off, dst_off, len);
+                    }
+                    let mut src = vec![0u8; src_off + len + 16];
+                    for (i, b) in src.iter_mut().enumerate() {
+                        *b = (i ^ 0x5A) as u8;
+                    }
+                    let mut dst = vec![0x55u8; dst_off + len + 16];
+                    let rc = unsafe {
+                        read_in_place(dst.as_mut_ptr().add(dst_off), src.as_ptr().add(src_off), len)
+                    };
+                    assert_eq!(rc, 0);
+                    assert_eq!(&dst[dst_off..dst_off + len], &src[src_off..src_off + len]);
+                    assert!(dst[..dst_off].iter().all(|&b| b == 0x55));
+                    assert!(dst[dst_off + len..].iter().all(|&b| b == 0x55));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn veh_recovers_faults_across_avx2_loops_and_tails() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+            VirtualProtect,
+        };
+        install();
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            assert!(!base.is_null());
+            let mut old_prot = 0u32;
+            let ok = VirtualProtect((base as usize + 4096) as *const _, 4096, PAGE_NOACCESS, &mut old_prot);
+            assert_ne!(ok, 0);
+            std::ptr::write_bytes(base.cast::<u8>(), 0x3C, 4096);
+
+            let page_end = base as usize + 4096;
+            let mut dst = [0u8; 512];
+            let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
+
+            // Valid read up to page end.
+            assert!(copy_known((page_end - 160) as *const u8, dst.as_mut_ptr(), 160));
+            assert!(dst[..160].iter().all(|&b| b == 0x3C));
+
+            // Faulting reads across 128B, 32B, 16B, and 8/4/2/1B tail instructions.
+            for (readable, len) in [
+                (64usize, 256usize), // faults in 128B loop
+                (16, 64),            // faults in 32B loop
+                (8, 16),             // faults in 16B xmm tail
+                (4, 8),              // faults in 8B tail
+                (2, 4),              // faults in 4B tail
+                (1, 2),              // faults in 2B tail
+                (0, 1),              // faults in 1B tail
+                (128 + 16 + 4, 128 + 16 + 8), // faults in 8B scalar tail after 128B+16B
+                (128 + 16 + 14, 128 + 16 + 15), // faults in 1B scalar tail after 128B+16B+8B+4B+2B
+            ] {
+                let src = (page_end - readable) as *const u8;
+                assert_eq!(larp_read_in_place(dst.as_mut_ptr(), src, len), 1);
+                if has_avx2 {
+                    assert_eq!(
+                        larp_read_in_place_avx2(dst.as_mut_ptr(), src, len),
+                        1,
+                        "AVX2 fault not recovered for readable={readable} len={len}"
+                    );
+                }
+                assert!(!copy_known(src, dst.as_mut_ptr(), len));
+            }
+
+            VirtualFree(base, 0, MEM_RELEASE);
+        }
     }
 }

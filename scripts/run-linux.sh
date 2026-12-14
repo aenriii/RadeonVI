@@ -10,8 +10,9 @@ Usage: scripts/run-linux.sh [options] [-- extra vodka.exe args]
   --resolution WxH    output size or auto, e.g. 3440x1440 or 5120x1440 (see scripts/lib/resolutions.txt)
   --aniso N           minimum anisotropic filtering for eligible textures (off, 2, 4, 8, 16)
   --4k | --1440p      shortcuts for 3840x2160 or 2560x1440
+  --portwatch         4K FSR Quality (1440p->4K), HW-RT on, frame generation and texture thinning off
   --hdr | --sdr       Wayland HDR10 on/off (default: on under Wayland)
-  --hud               MangoHud overlay (F9 toggles it)
+  --hud               MangoHud overlay (Shift_R+F12 toggles MangoHud; F9 toggles in-engine overlay)
   --card-times        LARP_CARD_TIMES=1 (GPU zone timings)
   --log PATH          log file (default /tmp/vodka_amd_play.log)
   --check             readiness report (Proton, prefix, vkd3d-proton, GPU, FSR 4); does not launch
@@ -36,6 +37,32 @@ source "$root/scripts/lib/hwdetect.sh"
 # shellcheck source=lib/fsr4.sh
 source "$root/scripts/lib/fsr4.sh"
 
+# Snapshot caller-provided overrides so linux.env cannot clobber VAR=val launches or auto-bench presets.
+_caller_override_vars=(
+    LARP_UPSCALER_SCALE
+    LARP_UPSCALER
+    LARP_FRAME_GENERATION
+    LARP_FRAME_GENERATOR
+    LARP_FRAME_RATE
+    LARP_FSR4
+    LARP_FSR4_PROVIDER
+    LARP_RT
+    LARP_STREAM_THIN
+    LARP_MIP_BIAS
+    LARP_HDR
+    LARP_HDR_PAPER_WHITE
+    LARP_GPU_PERF
+    LARP_SUBMIT_AHEAD
+    LARP_QUEUE_TIMES
+    LARP_RESOLUTION
+)
+declare -A _caller_overrides=()
+for _var in "${_caller_override_vars[@]}"; do
+    if [[ -n "${!_var:-}" ]]; then
+        _caller_overrides["$_var"]="${!_var}"
+    fi
+done
+
 # Optional persistent user env (never tracked in git)
 config_files=()
 for cfg in "${XDG_CONFIG_HOME:-$HOME/.config}/vodka-linux-amd/linux.env" "$root/linux.env"; do
@@ -45,6 +72,19 @@ for cfg in "${XDG_CONFIG_HOME:-$HOME/.config}/vodka-linux-amd/linux.env" "$root/
         config_files+=("$cfg")
     fi
 done
+
+for _var in "${!_caller_overrides[@]}"; do
+    export "$_var=${_caller_overrides[$_var]}"
+done
+unset _caller_override_vars _caller_overrides _var
+
+# Export non-empty engine overrides even when linux.env omitted `export`.
+for _var in LARP_UPSCALER_SCALE LARP_UPSCALER LARP_FRAME_GENERATION LARP_FRAME_GENERATOR LARP_FRAME_RATE LARP_RT LARP_SUBMIT_AHEAD LARP_QUEUE_TIMES; do
+    if [[ -n "${!_var:-}" ]]; then
+        export "$_var"
+    fi
+done
+unset _var
 
 mode="run"
 res_mode=""
@@ -57,6 +97,15 @@ while [[ $# -gt 0 ]]; do
         --aniso) LARP_ANISO_MIN="${2:?--aniso requires off, 2, 4, 8 or 16}"; shift 2 ;;
         --4k) res_mode="3840x2160"; shift ;;
         --1440p) res_mode="2560x1440"; shift ;;
+        --portwatch)
+            res_mode="3840x2160"
+            export LARP_UPSCALER=fsr
+            export LARP_UPSCALER_SCALE=67
+            export LARP_FRAME_GENERATION=off
+            export LARP_STREAM_THIN=off
+            export LARP_RT=hardware
+            shift
+            ;;
         --resolution) res_mode="${2:?--resolution requires WxH}"; shift 2 ;;
         --) shift; extra_args+=("$@"); break ;;
         --hdr) hdr_flag="1"; shift ;;
@@ -420,7 +469,7 @@ elif [[ "$want_hdr" == "1" && -n "${WAYLAND_DISPLAY:-}" && -f "$wayland_drv" ]];
         export WINE_HDR_COLORSPACE_LAYER=1
     fi
     export LARP_HDR=1
-    export LARP_HDR_PAPER_WHITE="${LARP_HDR_PAPER_WHITE:-200}"
+    export LARP_HDR_PAPER_WHITE="${LARP_HDR_PAPER_WHITE:-150}"
     display_desc="wayland (HDR10, primary=${WAYLANDDRV_PRIMARY_MONITOR:-auto}, paper_white=${LARP_HDR_PAPER_WHITE} nits)"
 else
     export LARP_HDR=0
@@ -474,9 +523,11 @@ if [[ "$mode" == "run" ]]; then
     # Seed crisp, sharp RadeonVI visual defaults on first launch (without locking F10 toggles).
     if [[ ! -f "$data_root/7952987A/settings.ini" ]]; then
         cat > "$data_root/7952987A/settings.ini" <<'EOF'
+[picture]
 frame_rate = 60
 upscaler = fsr
-upscaler_mode = balanced
+upscaler_mode = quality
+frame_generation = off
 upscaler_sharpening = 0.4
 depth_of_field = off
 heat_haze = off
@@ -592,10 +643,9 @@ fi
 # members of the "gamemode" group. It goes back to "auto" when the run ends,
 # however it ends.
 gpu_perf_note=""
-gpu_perf_raise() {
-    if [[ "${LARP_GPU_PERF:-auto}" =~ ^(0|off|no|false)$ ]]; then
-        return 0
-    fi
+# The AMD card with the most VRAM whose level can be read: sets
+# gpu_level_file and gpu_card, or fails.
+gpu_perf_card() {
     local dev best="" best_vram=-1 vram
     for dev in /sys/class/drm/card[0-9]*/device; do
         [[ -r "$dev/vendor" && "$(<"$dev/vendor")" == "0x1002" ]] || continue
@@ -609,10 +659,42 @@ gpu_perf_raise() {
             best_vram="$vram"
         fi
     done
-    [[ -n "$best" ]] || return 0
-    local level_file="$best/power_dpm_force_performance_level"
-    local card="${best%/device}"
-    card="${card##*/card}"
+    [[ -n "$best" ]] || return 1
+    gpu_level_file="$best/power_dpm_force_performance_level"
+    gpu_card="${best%/device}"
+    gpu_card="${gpu_card##*/card}"
+}
+# How this user may set the level: sets gpu_helper to "direct" or GameMode's
+# gpuclockctl, or fails.
+gpu_perf_helper() {
+    gpu_helper=""
+    if [[ -w "$gpu_level_file" ]]; then
+        # Writable by this user: no helper, no polkit.
+        gpu_helper=direct
+        return 0
+    fi
+    # LARP_GPUCLOCKCTL, the distribution paths, then the libexec/ of the
+    # GameMode that gamemoderun belongs to (NixOS keeps it in the store;
+    # its polkit policy names that path).
+    local gamemode_prefix="" gamemoderun_bin candidate
+    if gamemoderun_bin="$(command -v gamemoderun 2>/dev/null)"; then
+        gamemode_prefix="$(dirname "$(dirname "$(readlink -f "$gamemoderun_bin")")")"
+    fi
+    for candidate in ${LARP_GPUCLOCKCTL:+"$LARP_GPUCLOCKCTL"} /usr/lib/gamemode/gpuclockctl /usr/libexec/gpuclockctl \
+                     /usr/lib/x86_64-linux-gnu/gamemode/gpuclockctl ${gamemode_prefix:+"$gamemode_prefix/libexec/gpuclockctl"}; do
+        if [[ -x "$candidate" ]]; then
+            gpu_helper="$candidate"
+            break
+        fi
+    done
+    [[ -n "$gpu_helper" ]] && command -v pkexec >/dev/null 2>&1 && [[ " $(id -nG) " == *" gamemode "* ]]
+}
+gpu_perf_raise() {
+    if [[ "${LARP_GPU_PERF:-auto}" =~ ^(0|off|no|false)$ ]]; then
+        return 0
+    fi
+    gpu_perf_card || return 0
+    local level_file="$gpu_level_file" card="$gpu_card"
     local marker="${XDG_RUNTIME_DIR:-/tmp}/larp-gpu-perf-card$card"
     local level
     level="$(<"$level_file")"
@@ -622,30 +704,12 @@ gpu_perf_raise() {
         gpu_perf_note="performance level '$level' (set outside this script, left as it is)"
         return 0
     fi
-    local helper="" candidate
-    if [[ -w "$level_file" ]]; then
-        # Writable by this user: no helper, no polkit.
-        helper=direct
-    else
-        # LARP_GPUCLOCKCTL, the distribution paths, then the libexec/ of the
-        # GameMode that gamemoderun belongs to (NixOS keeps it in the store;
-        # its polkit policy names that path).
-        local gamemode_prefix="" gamemoderun_bin
-        if gamemoderun_bin="$(command -v gamemoderun 2>/dev/null)"; then
-            gamemode_prefix="$(dirname "$(dirname "$(readlink -f "$gamemoderun_bin")")")"
-        fi
-        for candidate in ${LARP_GPUCLOCKCTL:+"$LARP_GPUCLOCKCTL"} /usr/lib/gamemode/gpuclockctl /usr/libexec/gpuclockctl \
-                         /usr/lib/x86_64-linux-gnu/gamemode/gpuclockctl ${gamemode_prefix:+"$gamemode_prefix/libexec/gpuclockctl"}; do
-            if [[ -x "$candidate" ]]; then
-                helper="$candidate"
-                break
-            fi
-        done
-        if [[ -z "$helper" ]] || ! command -v pkexec >/dev/null 2>&1 || [[ " $(id -nG) " != *" gamemode "* ]]; then
-            gpu_perf_note="performance level 'auto' (tip: install GameMode and join the 'gamemode' group, or make $level_file writable for your user, to hold the card's top power state while playing)"
-            return 0
-        fi
+    local helper
+    if ! gpu_perf_helper; then
+        gpu_perf_note="performance level 'auto' (tip: install GameMode and join the 'gamemode' group, or make $level_file writable for your user, to hold the card's top power state while playing)"
+        return 0
     fi
+    helper="$gpu_helper"
     if [[ "$level" != "high" ]]; then
         if [[ "$helper" == direct ]]; then
             printf 'high\n' > "$level_file" 2>/dev/null || true
@@ -760,19 +824,47 @@ if [[ "$mode" == "check" ]]; then
     # d3dcompiler_47: our compute passes (ray tracing structures, indirect
     # argument checks) are compiled with D3DCompile at run time.
     # Wine's builtin (vkd3d-shader) has no RWByteAddressBuffer.Load4, which
-    # the ray tracing pool copy pass uses, so host ray tracing turns off.
-    d3dc_hint="host ray tracing turns off ('a pass of ours does not compile'): install a native d3dcompiler_47 (README-LINUX-AMD.md, Troubleshooting)"
-    case "$(dll_state "$sys32/d3dcompiler_47.dll")" in
-        wine-builtin) check_line warn "d3dcompiler_47" "Wine builtin (vkd3d-shader): $d3dc_hint" ;;
-        missing)
-            if [[ -n "$native_d3dc" ]] && ! dll_is_wine_builtin "$native_d3dc"; then
-                check_line info "d3dcompiler_47" "not in the prefix yet; the launch copies in $(tilde "$native_d3dc")"
-            else
-                check_line warn "d3dcompiler_47" "none in the prefix (Wine's builtin will be used): $d3dc_hint"
-            fi
-            ;;
-        *) check_line ok "d3dcompiler_47" "native ($(stat -c %s "$sys32/d3dcompiler_47.dll" 2>/dev/null || echo '?') bytes)" ;;
-    esac
+    # the ray tracing pool copy pass uses unless LARP_RT_COPY_SRV=1 is active.
+    # The launch copies a native one (VODKA_RUNTIME_DIR, then the install)
+    # into the prefix.
+    vodka_dir="${vodka_exe:+$(dirname "$vodka_exe")}"
+    d3dc_size() { stat -Lc %s "$1" 2>/dev/null || echo '?'; }
+    if [[ -f "$sys32/d3dcompiler_47.dll" ]] && ! dll_is_wine_builtin "$sys32/d3dcompiler_47.dll"; then
+        check_line ok "d3dcompiler_47" "native in prefix ($(d3dc_size "$sys32/d3dcompiler_47.dll") bytes)"
+    elif [[ -n "$vodka_dir" && -f "$vodka_dir/d3dcompiler_47.dll" ]] && ! dll_is_wine_builtin "$vodka_dir/d3dcompiler_47.dll"; then
+        check_line ok "d3dcompiler_47" "native beside vodka.exe ($(d3dc_size "$vodka_dir/d3dcompiler_47.dll") bytes)"
+    elif [[ -n "$native_d3dc" && -f "$native_d3dc" ]] && ! dll_is_wine_builtin "$native_d3dc"; then
+        check_line ok "d3dcompiler_47" "native in $(tilde "$(dirname "$native_d3dc")") (launch syncs into prefix; $(d3dc_size "$native_d3dc") bytes)"
+    else
+        d3dc_state="$(dll_state "$sys32/d3dcompiler_47.dll")"
+        if [[ "${LARP_RT_COPY_SRV:-0}" == "1" ]]; then
+            check_line info "d3dcompiler_47" "${d3dc_state} in prefix (Wine builtin): LARP_RT_COPY_SRV=1 keeps RDNA2 host RT on; native DLL in $(tilde "$runtime_dir") optional"
+        else
+            check_line warn "d3dcompiler_47" "${d3dc_state} in prefix (Wine builtin vkd3d-shader): host ray tracing turns off ('a pass of ours does not compile'); place native d3dcompiler_47.dll in $(tilde "$runtime_dir") (README-LINUX-AMD.md)"
+        fi
+    fi
+
+    # Display, tier, FSR 4, and GPU power state
+    if [[ "${LARP_HDR:-0}" == "1" ]]; then
+        check_line info "Display" "$display_desc (pass --sdr on Wayland SDR monitors)"
+    else
+        check_line info "Display" "$display_desc"
+    fi
+    check_line info "Hardware tier" "$HW_TIER_BANNER"
+    check_line info "FSR 4" "$FSR4_BANNER ($amdxc_ovr)"
+    if [[ "${LARP_GPU_PERF:-auto}" =~ ^(0|off|no|false)$ ]]; then
+        check_line info "GPU power" "LARP_GPU_PERF=${LARP_GPU_PERF}: driver default ('auto') kept"
+    elif ! gpu_perf_card; then
+        check_line info "GPU power" "no AMD performance level to hold; driver default kept"
+    elif gpu_perf_helper; then
+        if [[ "$gpu_helper" == direct ]]; then
+            check_line ok "GPU power" "'high' DPM during runs ($(tilde "$gpu_level_file") is writable; LARP_GPU_PERF=0 disables)"
+        else
+            check_line ok "GPU power" "eligible for 'high' DPM during runs (gamemode group + $(tilde "$gpu_helper"); LARP_GPU_PERF=0 disables)"
+        fi
+    else
+        check_line info "GPU power" "driver default 'auto' (install GameMode and join the 'gamemode' group, or make $gpu_level_file writable, to hold 'high' DPM while playing)"
+    fi
 
     # GPU, driver, kernel
     if [[ -n "$amd_card" ]]; then
@@ -801,9 +893,22 @@ if [[ "$mode" == "check" ]]; then
 
     # Runtime DLLs
     if [[ -n "${LARP_FSR_PATH:-}" ]]; then
-        check_line ok "FSR runtime" "LARP_FSR_PATH set${fsr_dir:+ ($(tilde "$fsr_dir"))}"
+        fsr_linux_dir="${fsr_dir:-$runtime_dir/fsr}"
+        if [[ "$LARP_FSR_PATH" == Z:* ]]; then
+            fsr_linux_dir="${LARP_FSR_PATH#Z:}"
+            fsr_linux_dir="${fsr_linux_dir//\\//}"
+        fi
+        missing_fsr=()
+        for ffx_dll in amd_fidelityfx_loader_dx12.dll amd_fidelityfx_upscaler_dx12.dll amd_fidelityfx_framegeneration_dx12.dll; do
+            [[ -f "$fsr_linux_dir/$ffx_dll" ]] || missing_fsr+=("$ffx_dll")
+        done
+        if (( ${#missing_fsr[@]} == 0 )); then
+            check_line ok "FSR runtime" "3 FidelityFX DLLs verified in $(tilde "$fsr_linux_dir")"
+        else
+            check_line warn "FSR runtime" "missing in $(tilde "$fsr_linux_dir"): ${missing_fsr[*]} (run ./scripts/get-runtimes-linux.sh)"
+        fi
     else
-        check_line warn "FSR runtime" "no fsr/ folder in $(tilde "$runtime_dir") (VODKA_RUNTIME_DIR) or $(tilde "$root"): FSR upscaling will not be there"
+        check_line warn "FSR runtime" "no fsr/ folder in $(tilde "$runtime_dir") (VODKA_RUNTIME_DIR) or $(tilde "$root"): run ./scripts/get-runtimes-linux.sh"
     fi
     if [[ "$check_failures" -gt 0 ]]; then
         echo "==> $check_failures problem(s), $check_warnings warning(s): fix the [FAIL] lines before launching."
@@ -888,8 +993,18 @@ fi
 if [[ -n "$overrides_warning" ]]; then
     echo "warning: $overrides_warning" >&2
 fi
-if [[ ! -f "$sys32/d3dcompiler_47.dll" ]] || dll_is_wine_builtin "$sys32/d3dcompiler_47.dll"; then
-    echo "    Warning:     d3dcompiler_47 is Wine's builtin: host ray tracing turns off; see README-LINUX-AMD.md (Troubleshooting) for a native one"
+has_native_d3dc=0
+if [[ -f "$sys32/d3dcompiler_47.dll" ]] && ! dll_is_wine_builtin "$sys32/d3dcompiler_47.dll"; then
+    has_native_d3dc=1
+elif [[ -n "$vodka_exe" && -f "$(dirname "$vodka_exe")/d3dcompiler_47.dll" ]] && ! dll_is_wine_builtin "$(dirname "$vodka_exe")/d3dcompiler_47.dll"; then
+    has_native_d3dc=1
+fi
+if (( has_native_d3dc == 0 )); then
+    if [[ "${LARP_RT_COPY_SRV:-0}" == "1" ]]; then
+        echo "    Note:        d3dcompiler_47 is Wine's builtin (LARP_RT_COPY_SRV=1 keeps RDNA2 host RT on; native DLL in $(tilde "$runtime_dir") optional)"
+    else
+        echo "    Warning:     d3dcompiler_47 is Wine's builtin: host ray tracing turns off; see README-LINUX-AMD.md (Troubleshooting) for a native one"
+    fi
 fi
 if [[ "$cpu_gov" == "powersave" ]] && ! grep -q "amd-pstate-epp" /sys/devices/system/cpu/cpu0/cpufreq/scaling_driver 2>/dev/null; then
     echo "    Tip: CPU governor is 'powersave'; add your user to the 'gamemode' group for max 1%/0.1% lows."

@@ -246,10 +246,10 @@ def parse_args() -> argparse.Namespace:
         p.error("--evidence-minutes must not be negative")
     args.exe_name = pw.safe_app_name(args.exe_name)
     if args.portwatch_evidence:
-        if (args.preset, args.res, args.hdr, args.upscaler, args.mode, args.fg) != (
-            "portwatch-rt", "--4k", "--hdr", "fsr", "quality", "off"
+        if (args.preset, args.res, args.upscaler, args.mode, args.fg) != (
+            "portwatch-rt", "--4k", "fsr", "quality", "off"
         ) or args.no_overlay:
-            p.error("--portwatch-evidence requires the 4K HDR10 portwatch-rt defaults and an overlay")
+            p.error("--portwatch-evidence requires the 4K portwatch-rt defaults (FSR Quality, FG off) and an overlay")
         if not shutil.which("mangohud"):
             p.error("--portwatch-evidence requires MangoHud")
         if args.warmup_secs:
@@ -807,6 +807,9 @@ def main() -> int:
     if not args.no_overlay:
         env.setdefault("LARP_PERF_OVERLAY", "1")
     if args.preset == "portwatch-rt":
+        env.pop("RADEONVI_UPSCALER_SCALE", None)
+        env["LARP_RT"] = "hardware"
+        env["LARP_STREAM_THIN"] = "off"
         env["LARP_D3D12_DRED"] = "0"
 
     cap_dir: Path | None = None
@@ -1143,7 +1146,7 @@ def main() -> int:
             problems.append(f"unexpected swap chain size {actual}")
         if not saved_shots:
             problems.append("no 3840x2160 screenshots")
-        if not health["hdr_active"]:
+        if args.hdr == "--hdr" and not health["hdr_active"]:
             problems.append("HDR10 swap chain not active")
         if health["untranslated_shaders"]:
             problems.append(f"{health['untranslated_shaders']} untranslated shader(s)")

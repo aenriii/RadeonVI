@@ -326,11 +326,11 @@ fn submit_cut(this: This, lists: &[This]) {
 
 /// `LARP_SUBMIT_AHEAD` (`crate::submitahead`): detached title submission sent on the layer thread.
 /// Ported from LarpCity PR #5706 (GPL-3.0-or-later), adapted to VODKA's
-/// queue (`VecDeque<Held>` with the `WAITING_LEN` mirror).
+/// queue (`VecDeque<Held>` with the `WAITING_LEN` mirror) and `sendprep` group splitting.
 pub(crate) struct Ahead {
     queue: usize,
     to: usize,
-    head: Vec<(Vec<crate::list::Detached>, Vec<usize>)>,
+    head: Vec<(Vec<crate::list::Detached>, Vec<usize>, Vec<crate::list::DetachedSpan>)>,
     tail: crate::list::Parts,
     lists: usize,
 }
@@ -342,7 +342,7 @@ unsafe impl Send for Ahead {}
 impl Ahead {
     fn take(this: This, lists: &[This]) -> Ahead {
         let cut = lists.iter().position(|&l| crate::list::cut_list(l)).unwrap_or(lists.len());
-        let head = if cut > 0 { vec![crate::list::detach(&lists[..cut])] } else { Vec::new() };
+        let head = if cut > 0 { vec![crate::list::detach_with_spans(&lists[..cut])] } else { Vec::new() };
         let tail = if cut < lists.len() { crate::list::detach_parts(&lists[cut..]) } else { Vec::new() };
         Ahead {
             queue: this as usize,
@@ -367,13 +367,13 @@ impl Ahead {
         } else {
             (Vec::new(), self.head)
         };
-        for (taken, order) in now {
-            host.execute_late(taken, order, self.to, [0; 2]);
+        for (taken, order, spans) in now {
+            crate::host::sendprep::execute_detached(host, taken, order, &spans, self.to);
         }
         let mut pushed = false;
         {
             let mut held = lock(&queue(this).held);
-            for (taken, order) in behind {
+            for (taken, order, _) in behind {
                 held.push_back(Held::Run(taken, order, [0; 2]));
                 pushed = true;
             }
