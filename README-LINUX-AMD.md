@@ -63,6 +63,7 @@ The launch runs GE-Proton's Wine directly, outside Steam, which on NixOS needs `
     # d3dcompiler.enable = false;  # leave out d3dcompiler_47.dll
     # fidelityfx.enable = false;   # leave out the FSR DLLs
     gpuPerf.enable = true;  # optional: lets the "video" group hold the card's top power state, no pkexec needed
+    proton.package = pkgs.proton-ge-bin;  # optional: launch with this Proton (GE-Proton 11-16 or later)
     environment.LARP_HDR = "0";  # optional: launch defaults; the environment and linux.env still win
     ntsync.enable = true;   # optional: ntsync module and /dev/ntsync access
   };

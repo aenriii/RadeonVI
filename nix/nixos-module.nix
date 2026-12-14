@@ -61,6 +61,18 @@ in
       '';
     };
 
+    proton.package = lib.mkOption {
+      type = with lib.types; nullOr package;
+      default = null;
+      example = lib.literalExpression "pkgs.proton-ge-bin";
+      description = ''
+        A Proton to launch with (its steamcompattool output when it has one),
+        set as PROTON_DIR for the package's commands. Null finds one in the
+        Steam folders and STEAM_EXTRA_COMPAT_TOOLS_PATHS. RadeonVI is tested
+        with GE-Proton 11-16 and later.
+      '';
+    };
+
     gpuPerf = {
       enable = lib.mkEnableOption ''
         write access to amdgpu's power_dpm_force_performance_level for a
@@ -111,7 +123,11 @@ in
         programs.radeonvi.finalPackage = cfg.package.override {
           withD3DCompiler = cfg.d3dcompiler.enable;
           withFidelityFX = cfg.fidelityfx.enable;
-          extraEnv = cfg.environment;
+          extraEnv =
+            lib.optionalAttrs (cfg.proton.package != null) {
+              PROTON_DIR = "${cfg.proton.package.steamcompattool or cfg.proton.package}";
+            }
+            // cfg.environment;
         };
       }
       (lib.mkIf cfg.nix-ld.enable { programs.nix-ld.enable = lib.mkDefault true; })
@@ -124,9 +140,12 @@ in
       })
       (lib.mkIf cfg.ntsync.enable {
         boot.kernelModules = [ "ntsync" ];
-        services.udev.extraRules = ''
-          KERNEL=="ntsync", MODE="0660", TAG+="uaccess"
-        '';
+        # uaccess is applied in 73-seat-late.rules: a rule in extraRules (99-local.rules) comes too late
+        services.udev.packages = [
+          (pkgs.writeTextDir "lib/udev/rules.d/70-radeonvi-ntsync.rules" ''
+            KERNEL=="ntsync", MODE="0660", TAG+="uaccess"
+          '')
+        ];
       })
     ]
   );
