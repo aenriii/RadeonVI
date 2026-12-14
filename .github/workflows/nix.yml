@@ -1,0 +1,45 @@
+name: Nix
+
+on:
+  pull_request:
+    paths:
+      - 'flake.nix'
+      - 'flake.lock'
+      - 'nix/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'apps/**'
+      - 'crates/**'
+      - 'shaders/**'
+      - 'third-party/**'
+      - 'scripts/run-linux.sh'
+      - 'scripts/lib/**'
+      - 'launcher/vodka_launcher.py'
+      - '.github/workflows/nix.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  flake:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@v31
+      - name: Evaluate the flake and its modules
+        run: nix flake check --no-build
+      - name: Build the package (engine, shader packs, runtimes, launcher)
+        run: nix build -L .#radeonvi
+      - name: Readiness check from the store
+        # No game or GPU on the runner: the check fails on those, but must
+        # find vodka.exe and the packaged runtimes.
+        run: |
+          out=$(./result/bin/radeonvi --check 2>&1 || true)
+          printf '%s\n' "$out"
+          grep -q '\[ ok \] vodka.exe' <<<"$out"
+          grep -q 'FSR runtime .*LARP_FSR_PATH set' <<<"$out"
