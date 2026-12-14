@@ -445,20 +445,26 @@ hw_find_proton() {
 # current mode, else the first connected output's, from xrandr (Xwayland's
 # outputs under Wayland). Prints nothing when there is no xrandr or display.
 hw_display_size() {
-    local xrandr_bin="${1:-}"
-    [[ -n "$xrandr_bin" && -x "$xrandr_bin" ]] || xrandr_bin="$(command -v xrandr 2>/dev/null || true)"
-    [[ -n "$xrandr_bin" ]] || return 1
-    "$xrandr_bin" --current 2>/dev/null | awk '
-        $2 == "connected" {
-            for (i = 3; i <= NF; i++) {
-                if ($i ~ /^[0-9]+x[0-9]+\+/) {
-                    split($i, g, "+")
-                    if ($3 == "primary") { primary = g[1] } else if (first == "") { first = g[1] }
-                    break
+    # Candidates in order ($1, e.g. Proton's own, then the system's); the
+    # first that reports a size wins, since one may not run outside its runtime.
+    local xrandr_bin size
+    for xrandr_bin in "${1:-}" "$(command -v xrandr 2>/dev/null || true)"; do
+        [[ -n "$xrandr_bin" && -x "$xrandr_bin" ]] || continue
+        size="$("$xrandr_bin" --current 2>/dev/null | awk '
+            $2 == "connected" {
+                for (i = 3; i <= NF; i++) {
+                    if ($i ~ /^[0-9]+x[0-9]+\+/) {
+                        split($i, g, "+")
+                        if ($3 == "primary") { primary = g[1] } else if (first == "") { first = g[1] }
+                        break
+                    }
                 }
             }
-        }
-        END { size = primary != "" ? primary : first; if (size == "") exit 1; print size }'
+            END { size = primary != "" ? primary : first; if (size == "") exit 1; print size }')" || continue
+        printf '%s\n' "$size"
+        return 0
+    done
+    return 1
 }
 
 # The output size to use instead of a tier default ($2) larger than the

@@ -54,6 +54,12 @@ class ResolutionTests(unittest.TestCase):
             cmd = 'source scripts/lib/hwdetect.sh; hw_display_size "$1"'
             out = subprocess.run(["bash", "-c", cmd, "size", str(fake)], cwd=ROOT, capture_output=True, text=True)
             self.assertEqual(out.stdout.strip(), "2560x1440")
+            broken = Path(tmp) / "broken-xrandr"
+            broken.write_text("#!/bin/sh\nexit 127\n")
+            broken.chmod(0o755)
+            env = dict(os.environ, PATH=f"{tmp}:{os.environ['PATH']}")
+            out = subprocess.run(["bash", "-c", cmd, "size", str(broken)], cwd=ROOT, capture_output=True, text=True, env=env)
+            self.assertEqual(out.stdout.strip(), "2560x1440")
             fake.write_text(fake.read_text().replace(" primary", ""))
             out = subprocess.run(["bash", "-c", cmd, "size", str(fake)], cwd=ROOT, capture_output=True, text=True)
             self.assertEqual(out.stdout.strip(), "1920x1080")
