@@ -51,7 +51,7 @@ The package installs `radeonvi` (`scripts/run-linux.sh`), `radeonvi-launcher`, `
 
 Proton is found in the usual Steam folders and in `STEAM_EXTRA_COMPAT_TOOLS_PATHS`. That covers GE-Proton installed through `programs.steam.extraCompatPackages = [ pkgs.proton-ge-bin ]`. GameMode's `gpuclockctl` is found beside `gamemoderun`, so the card's top power state also works on NixOS for members of the `gamemode` group. When the user can write `power_dpm_force_performance_level` directly, as `gpuPerf.enable` sets up, the launch needs neither GameMode nor pkexec.
 
-The launch runs GE-Proton's Wine directly, outside Steam, which on NixOS needs `programs.nix-ld`. The NixOS module turns it on:
+The launch runs GE-Proton's Wine directly, outside Steam. Wine starts 32-bit helpers from Proton's `i386-unix` on every launch, and NixOS has no 32-bit loader outside an FHS runtime. The NixOS module therefore runs Wine inside `steam-run` (`wineWrapper`, unfree like Steam; set `LARP_WINE_WRAPPER` for the same elsewhere), and also turns on `programs.nix-ld`. `radeonvi --check` warns when neither a wrapper nor `/lib/ld-linux.so.2` is there. The module:
 
 ```nix
 {

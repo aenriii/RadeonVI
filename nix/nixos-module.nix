@@ -61,6 +61,19 @@ in
       '';
     };
 
+    wineWrapper = lib.mkOption {
+      type = with lib.types; nullOr str;
+      default = lib.getExe pkgs.steam-run;
+      defaultText = lib.literalExpression "lib.getExe pkgs.steam-run";
+      description = ''
+        The command Wine runs inside (LARP_WINE_WRAPPER). Proton's Wine starts
+        32-bit helpers on every launch, which need /lib/ld-linux.so.2 and
+        32-bit libraries that NixOS does not provide outside an FHS runtime;
+        nix-ld only covers 64-bit programs. steam-run is unfree, like Steam.
+        Null runs Wine directly.
+      '';
+    };
+
     proton.package = lib.mkOption {
       type = with lib.types; nullOr package;
       default = null;
@@ -124,7 +137,8 @@ in
           withD3DCompiler = cfg.d3dcompiler.enable;
           withFidelityFX = cfg.fidelityfx.enable;
           extraEnv =
-            lib.optionalAttrs (cfg.proton.package != null) {
+            lib.optionalAttrs (cfg.wineWrapper != null) { LARP_WINE_WRAPPER = cfg.wineWrapper; }
+            // lib.optionalAttrs (cfg.proton.package != null) {
               PROTON_DIR = "${cfg.proton.package.steamcompattool or cfg.proton.package}";
             }
             // cfg.environment;

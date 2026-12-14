@@ -246,6 +246,26 @@ if [[ -n "$PROTON_DIR" && -d "$PROTON_DIR/files/lib/x86_64-linux-gnu" ]]; then
     export LD_LIBRARY_PATH="$PROTON_DIR/files/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
 export WINEDEBUG="${WINEDEBUG:--all}"
+
+# A command the Wine processes run inside, split on spaces: an FHS runtime
+# such as steam-run where the host has no 32-bit loader (NixOS). Wine starts
+# 32-bit helpers from Proton's i386-unix on every launch, and those need
+# /lib/ld-linux.so.2 and 32-bit libraries.
+wine_wrapper=()
+if [[ -n "${LARP_WINE_WRAPPER:-}" ]]; then
+    read -r -a wine_wrapper <<<"$LARP_WINE_WRAPPER"
+fi
+if [[ "$mode" == "check" && -n "$PROTON_DIR" ]]; then
+    if (( ${#wine_wrapper[@]} > 0 )); then
+        if command -v "${wine_wrapper[0]}" >/dev/null 2>&1; then
+            check_line ok "Wine wrapper" "${wine_wrapper[*]}"
+        else
+            fail_or_report "Wine wrapper" "LARP_WINE_WRAPPER names '${wine_wrapper[0]}', which is not installed"
+        fi
+    elif [[ -d "$PROTON_DIR/files/lib/wine/i386-unix" && ! -e /lib/ld-linux.so.2 ]]; then
+        check_line warn "32-bit runtime" "no /lib/ld-linux.so.2 for Proton's 32-bit helpers: Wine will not start. Set LARP_WINE_WRAPPER to an FHS runtime (e.g. steam-run) or install 32-bit glibc"
+    fi
+fi
 sys32="$WINEPREFIX/drive_c/windows/system32"
 
 # Linux + AMD RADV stack
@@ -796,7 +816,7 @@ fi
 if [[ "$mode" == "print-env" ]]; then
     env | grep -E '^(WINE|STEAM_COMPAT_|VKD3D_|DXVK_|RADV_|radv_|MESA_|AMD_|VK_|LARP_|GLIBC_TUNABLES=|LD_LIBRARY_PATH=|PROTON_|SDL_|DISABLE_LSFG|MANGOHUD|WAYLANDDRV_|FSR4_|MLFG_|DXIL_SPIRV_CONFIG=)' | LC_ALL=C sort
     printf 'COMMAND='
-    printf '%q ' "${launch_prefix[@]}" "$wine_bin" "$vodka_exe" run "$game_win" --execute --console "$LARP_CONSOLE" "${budget_args[@]}" "${extra_args[@]}"
+    printf '%q ' "${launch_prefix[@]}" "${wine_wrapper[@]}" "$wine_bin" "$vodka_exe" run "$game_win" --execute --console "$LARP_CONSOLE" "${budget_args[@]}" "${extra_args[@]}"
     printf '\n'
     exit 0
 fi
@@ -805,8 +825,8 @@ fi
 mkdir -p "$WINEPREFIX"
 if [[ ! -f "$WINEPREFIX/system.reg" ]]; then
     echo "==> Creating the Wine prefix (first run, takes a minute)"
-    WINEDLLOVERRIDES="mscoree=;mshtml=;winemenubuilder.exe=d" "$wine_bin" wineboot -u >/dev/null 2>&1 || true
-    "$WINESERVER" -w >/dev/null 2>&1 || true
+    WINEDLLOVERRIDES="mscoree=;mshtml=;winemenubuilder.exe=d" "${wine_wrapper[@]}" "$wine_bin" wineboot -u >/dev/null 2>&1 || true
+    "${wine_wrapper[@]}" "$WINESERVER" -w >/dev/null 2>&1 || true
 fi
 # Copies `src` over the prefix's `dst` when they differ. Written beside it
 # first and renamed, so a symlink there (into a Proton install) is
@@ -883,4 +903,4 @@ echo "    Log:         $log_file"
     printf '%s\n' "$FSR4_LOG_HEADER"
     printf '%s\n' "$HW_TIER_BANNER"
 } > "$log_file"
-exec "${launch_prefix[@]}" "$wine_bin" "$vodka_exe" run "$game_win" --execute --console "$LARP_CONSOLE" "${budget_args[@]}" "${extra_args[@]}" >>"$log_file" 2>&1
+exec "${launch_prefix[@]}" "${wine_wrapper[@]}" "$wine_bin" "$vodka_exe" run "$game_win" --execute --console "$LARP_CONSOLE" "${budget_args[@]}" "${extra_args[@]}" >>"$log_file" 2>&1
