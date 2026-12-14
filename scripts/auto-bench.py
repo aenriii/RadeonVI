@@ -167,6 +167,13 @@ def parse_args() -> argparse.Namespace:
     hdr = p.add_mutually_exclusive_group()
     hdr.add_argument("--hdr", dest="hdr", action="store_const", const="--hdr")
     hdr.add_argument("--sdr", dest="hdr", action="store_const", const="--sdr")
+    p.add_argument(
+        "--gamescope",
+        action="store_true",
+        default=os.environ.get("LARP_GAMESCOPE", "0").lower() in ("1", "on", "yes", "true"),
+        help="Run inside a nested gamescope at the run's resolution, scaled to the display "
+        "(4K on a smaller monitor); SDR only. On by default when LARP_GAMESCOPE=1",
+    )
     p.add_argument("--profile", action="store_true", help="Enable LARP_CARD_TIMES=1 GPU breakdown")
     p.add_argument("--no-overlay", action="store_true", help="Hide the live on-screen FPS/1%%/0.1%% overlay")
     p.add_argument("--capture-screenshots", action="store_true", help="Capture full-resolution screenshots via LARP_CAPTURE during static & spin")
@@ -232,6 +239,11 @@ def parse_args() -> argparse.Namespace:
     }[args.preset]
     if args.res is None:
         args.res = preset_defaults[0]
+    if args.gamescope:
+        # run-linux.sh does not use Wayland HDR10 inside gamescope.
+        if args.hdr == "--hdr":
+            p.error("--gamescope runs in SDR: use --sdr")
+        args.hdr = "--sdr"
     if args.hdr is None:
         args.hdr = preset_defaults[1]
     if args.upscaler is None:
@@ -825,6 +837,8 @@ def main() -> int:
         cmd.extend(["--aniso", args.aniso])
     if args.profile:
         cmd.append("--card-times")
+    if args.gamescope:
+        cmd.append("--gamescope")
 
     mango_tmp = None
     mango_dir: Path | None = None

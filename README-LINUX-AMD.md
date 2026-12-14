@@ -249,6 +249,10 @@ python3 scripts/auto-bench.py --resolution 3440x1440 --sdr --mode quality --fg o
 
 # Play PortWatch-compliant 4K FSR Quality (1440p->4K), HW-RT on, FG and texture thinning off
 ./scripts/run-linux.sh --portwatch        # add --sdr on Wayland SDR monitors
+# The same 4K run on a smaller monitor: a nested gamescope renders 3840x2160
+# and scales it to the display (SDR; LARP_GAMESCOPE_OUTPUT=WxH sets the window)
+./scripts/run-linux.sh --portwatch --gamescope
+python3 scripts/auto-bench.py --preset portwatch-rt --gamescope
 
 # Play 4K HDR10 (Wayland defaults to HDR10; pass --sdr on SDR monitors or set LARP_HDR=0 in linux.env)
 ./scripts/run-linux.sh --4k --hdr

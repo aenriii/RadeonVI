@@ -12,6 +12,9 @@ Usage: scripts/run-linux.sh [options] [-- extra vodka.exe args]
   --4k | --1440p      shortcuts for 3840x2160 or 2560x1440
   --portwatch         4K FSR Quality (1440p->4K), HW-RT on, frame generation and texture thinning off
   --hdr | --sdr       Wayland HDR10 on/off (default: on under Wayland)
+  --gamescope         run inside a nested gamescope that renders at the game's
+                      resolution and scales it to the display (LARP_GAMESCOPE=1),
+                      e.g. --portwatch --gamescope for 4K on a smaller monitor
   --hud               MangoHud overlay (Shift_R+F12 toggles MangoHud; F9 toggles in-engine overlay)
   --card-times        LARP_CARD_TIMES=1 (GPU zone timings)
   --log PATH          log file (default /tmp/vodka_amd_play.log)
@@ -86,6 +89,7 @@ for _var in LARP_UPSCALER_SCALE LARP_UPSCALER LARP_FRAME_GENERATION LARP_FRAME_G
 done
 unset _var
 
+orig_args=("$@")
 mode="run"
 res_mode=""
 hdr_flag=""
@@ -112,6 +116,7 @@ while [[ $# -gt 0 ]]; do
         --sdr) hdr_flag="0"; shift ;;
         --card-times) export LARP_CARD_TIMES=1; shift ;;
         --hud) hud_flag="1"; shift ;;
+        --gamescope) export LARP_GAMESCOPE=1; shift ;;
         --log) log_file="${2:?--log requires a path}"; shift 2 ;;
         --check) mode="check"; shift ;;
         --detect) mode="detect"; shift ;;
@@ -208,6 +213,43 @@ if [[ ! "$LARP_RESOLUTION" =~ ^[0-9]+x[0-9]+$ ]] ||
 fi
 if [[ "$mode" == "check" ]]; then
     check_line ok "Output" "$LARP_RESOLUTION${res_display:+ (display $res_display)}"
+fi
+
+# Nested gamescope: the game renders at LARP_RESOLUTION in gamescope's own
+# X server, and gamescope scales the frames to a window the size of the
+# display. A 4K run (PortWatch Lab's 1440p->4K FSR Quality) then works on a
+# 1080p monitor. The launch runs again inside it, where HW_GAMESCOPE is 1.
+# LARP_GAMESCOPE_OUTPUT sets the window size and LARP_GAMESCOPE_ARGS adds
+# gamescope options. Wayland HDR10 is not used inside gamescope.
+if [[ "${LARP_GAMESCOPE:-0}" =~ ^(1|on|yes|true)$ && "$HW_GAMESCOPE" != "1" && -z "${LARP_GAMESCOPE_INNER:-}" ]]; then
+    gs_bin="${LARP_GAMESCOPE_BIN:-$(command -v gamescope || true)}"
+    gs_output="${LARP_GAMESCOPE_OUTPUT:-${res_display:-$(hw_display_size "${PROTON_DIR:+$PROTON_DIR/files/bin/xrandr}" || true)}}"
+    [[ "$gs_output" =~ ^[0-9]+x[0-9]+$ ]] || gs_output="$LARP_RESOLUTION"
+    gs_args=()
+    if [[ -n "${LARP_GAMESCOPE_ARGS:-}" ]]; then
+        read -r -a gs_args <<<"$LARP_GAMESCOPE_ARGS"
+    fi
+    if [[ "$mode" == "check" ]]; then
+        if [[ -n "$gs_bin" && -x "$gs_bin" ]]; then
+            check_line ok "gamescope" "renders ${LARP_RESOLUTION}, shown at ${gs_output} ($(tilde "$gs_bin"))"
+        else
+            fail_or_report "gamescope" "LARP_GAMESCOPE is on but gamescope is not installed (or set LARP_GAMESCOPE_BIN)"
+        fi
+    elif [[ "$mode" == "run" ]]; then
+        if [[ -z "$gs_bin" || ! -x "$gs_bin" ]]; then
+            echo "error: --gamescope: gamescope is not installed (or set LARP_GAMESCOPE_BIN)" >&2
+            exit 2
+        fi
+        echo "==> gamescope: rendering ${LARP_RESOLUTION}, shown at ${gs_output}"
+        exec "$gs_bin" -w "${LARP_RESOLUTION%x*}" -h "${LARP_RESOLUTION#*x}" \
+            -W "${gs_output%x*}" -H "${gs_output#*x}" -f --force-grab-cursor "${gs_args[@]}" \
+            -- env LARP_GAMESCOPE_INNER=1 "$root/scripts/run-linux.sh" "${orig_args[@]}"
+    fi
+fi
+if [[ -n "${LARP_GAMESCOPE_INNER:-}" && "$HW_GAMESCOPE" != "1" ]]; then
+    # gamescope did not say it is there (GAMESCOPE_WAYLAND_DISPLAY):
+    # still treat the display as gamescope's.
+    HW_GAMESCOPE=1
 fi
 
 # Locate vodka.exe (dist layout beside script, or cargo target)
