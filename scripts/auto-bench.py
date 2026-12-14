@@ -428,6 +428,15 @@ def _detect_git_meta(root: Path) -> dict[str, str]:
         ).stdout.strip())
     except Exception:
         dirty = None
+    if not commit:
+        # An install without a checkout (the Nix package): its wrappers set
+        # RADEONVI_VERSION to <release>-<short commit>, or -dirty.
+        version = os.environ.get("RADEONVI_VERSION", "")
+        rev = version.rpartition("-")[2]
+        if rev and rev != "dirty" and re.fullmatch(r"[0-9a-f]{7,40}", rev):
+            commit, dirty = rev, False
+        elif version:
+            commit, dirty = version, True
     return {"repo_url": FORK_REPO_URL, "git_commit": commit, "git_branch": branch, "git_dirty": dirty}
 
 

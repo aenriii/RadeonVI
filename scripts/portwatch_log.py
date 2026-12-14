@@ -26,6 +26,7 @@ Command line:
   portwatch_log.py check FRAME_LOG.csv [--exe-name vodka.exe]
   portwatch_log.py stats MANGOHUD.csv
   portwatch_log.py conform PLAY.log [--preset portwatch-rt]
+  portwatch_log.py form MANGOHUD.csv [--log PLAY.log] [--skip-secs N]
 """
 
 from __future__ import annotations
@@ -766,6 +767,147 @@ def _cmd_conform(a: argparse.Namespace) -> int:
     return 0 if result["ok"] else 3
 
 
+def second_fps(times: list[float]) -> list[float]:
+    """Frame rate of each whole second of frames (what an overlay's lowest
+    and highest show)."""
+    out: list[float] = []
+    n, acc = 0, 0.0
+    for t in times:
+        n += 1
+        acc += t
+        if acc >= 1000.0:
+            out.append(1000.0 * n / acc)
+            n, acc = 0, 0.0
+    return out
+
+
+def _preamble_ram_gib(preamble: bytes) -> float | None:
+    """Total RAM from MangoHud's system-info lines (the `ram` column, kB)."""
+    lines = preamble.decode("utf-8", "replace").splitlines()
+    for head, row in zip(lines, lines[1:]):
+        cols = head.split(",")
+        if "ram" in cols and "os" in cols:
+            try:
+                return int(row.split(",")[cols.index("ram")]) / (1 << 20)
+            except (ValueError, IndexError):
+                return None
+    return None
+
+
+def _png_size(path: Path) -> tuple[int, int] | None:
+    try:
+        head = path.read_bytes()[:24]
+    except OSError:
+        return None
+    if head[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    return int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
+
+
+def _cmd_form(a: argparse.Namespace) -> int:
+    """Every number the Lab's report form (https://portwatch-vi.xyz/lab/#report)
+    asks for, in its order, from one play session."""
+    log = read_mangohud(Path(a.csv))
+    if log is None:
+        print(f"error: {a.csv}: no MangoHud frametime/elapsed header", file=sys.stderr)
+        return 2
+    frames = log.frames
+    if a.skip_secs > 0:
+        frames = [f for f in frames if f.ns >= a.skip_secs * 1e9]
+    times = [f.ms for f in frames]
+    game_log = Path(a.log) if a.log else None
+    text = game_log.read_text(encoding="utf-8", errors="replace") if game_log and game_log.is_file() else ""
+    lines = clean_lines(text) if text else []
+    conf = portwatch_conformance(text) if text else None
+    checks = {c["name"]: c for c in (conf or {}).get("checks", [])}
+
+    def line(label: str, value: str) -> None:
+        print(f"  {label:<22} {value}")
+
+    def mark(name: str) -> str:
+        c = checks.get(name)
+        return "?" if c is None else ("ok" if c["ok"] else "NO")
+
+    print("1. What you tested")
+    build = next((m.group(1) for l in lines if (m := re.search(r'VODKA-BUILD-ID:([^;"]+)', l))), "")
+    version = os.environ.get("RADEONVI_VERSION", "")
+    line("Build", "RadeonVI")
+    line("Version", version or build or "(not known: run from the package or give the commit)")
+
+    print("2. Your settings")
+    if conf:
+        line("1440p -> 4K", f"{mark('output_3840x2160')} output, {mark('fsr_quality_2560x1440')} 2560x1440 render ({checks['fsr_quality_2560x1440']['detail']})")
+        line("Upscaler", "FSR, on Quality" if checks["fsr_upscaler"]["ok"] and checks["fsr_quality_2560x1440"]["ok"] else f"NOT FSR Quality: {checks['fsr_upscaler']['detail']}")
+        line("Ray tracing", "On" if checks["ray_tracing_on"]["ok"] else f"Off ({checks['ray_tracing_on']['detail']})")
+        line("No frame generation", f"{mark('frame_generation_off')} ({checks['frame_generation_off']['detail']})")
+        line("Settings rule", "followed" if conf["ok"] else "NOT followed: " + "; ".join(conf["failures"]))
+    else:
+        line("Settings", f"no game log ({a.log}): pass --log to check them")
+
+    print("3. How far it got")
+    line("How far", "pick by hand (Playable = you controlled a character)")
+    span = span_secs(frames)
+    line("Time played", f"{span / 60.0:.1f} min logged" + ("" if span >= FULL_WEIGHT_SECS else " (under 5 min counts half)"))
+    crit = critical_lines(lines) if lines else []
+    line("Crashes", "0" if lines and not crit else (f"check: {len(crit)} critical line(s), first: {short_line(crit[0], 100)}" if crit else "? (no game log)"))
+
+    print("4. Frame rate")
+    lab = lab_frame_stats(times)
+    secs = second_fps(times)
+    if lab:
+        line("Average", f"{lab['avg']} fps")
+        line("Lowest", f"{min(secs):.1f} fps (slowest second; the Lab's 1% low is {lab['low1']} fps)" if secs else "?")
+        line("Highest", f"{max(secs):.1f} fps (fastest second)" if secs else "?")
+    out = Path(a.frames_out) if a.frames_out else Path(a.csv).with_name("portwatch-frames.csv")
+    verdict = export_presentmon(frames, out, a.exe_name)
+    if verdict["ok"]:
+        line("Frame-time log", f"{out} (passes the Lab's check; upload it)")
+        for w in verdict["warnings"]:
+            line("", f"note: {w}")
+    else:
+        line("Frame-time log", f"not written: {verdict['why']}")
+
+    print("5. Memory")
+    mem = mango_memory(frames)
+    vram_total = None
+    card = find_amdgpu_card()
+    if card is not None:
+        total = _read_int(card / "mem_info_vram_total")
+        vram_total = total / (1 << 30) if total else None
+    if "vram_peak_gib" in mem:
+        line("Video memory used", f"{mem['vram_peak_gib']:.1f} GB peak, GPU-wide (median {mem['vram_median_gib']:.1f})")
+    else:
+        line("Video memory used", "? (no gpu_vram_used column: MangoHud's vram option)")
+    if "process_ram_peak_gib" in mem:
+        line("RAM used by the game", f"{mem['process_ram_peak_gib']:.1f} GB peak (median {mem['process_ram_median_gib']:.1f})")
+    else:
+        line("RAM used by the game", "? (no process_rss column: MangoHud's procmem option)")
+    if vram_total and "vram_peak_gib" in mem:
+        full = mem["vram_peak_gib"] >= 0.97 * vram_total
+        line("Ran out of video mem", f"{'likely: ' if full else 'no: '}{mem['vram_peak_gib']:.2f} of {vram_total:.2f} GB at the peak")
+    ram_total = _preamble_ram_gib(log.preamble)
+    if ram_total and "system_ram_peak_gib" in mem:
+        full = mem["system_ram_peak_gib"] >= 0.95 * ram_total
+        line("RAM was full", f"{'likely: ' if full else 'no: '}{mem['system_ram_peak_gib']:.1f} of {ram_total:.1f} GB used at the peak")
+
+    print("6. Graphical fidelity")
+    line("Fidelity", "by eye, against the Series X")
+
+    print("7. Evidence")
+    shots: list[Path] = []
+    for d in ([Path(a.captures)] if a.captures else []) + [Path("/tmp")]:
+        pattern = "*.png" if a.captures and d == Path(a.captures) else "gamescope_*.png"
+        shots += sorted(d.glob(pattern), key=lambda q: q.stat().st_mtime)[-5:]
+    if shots:
+        for shot in shots:
+            size = _png_size(shot)
+            ok = size == (3840, 2160)
+            line("Screenshot", f"{shot} ({'x'.join(map(str, size)) if size else '?'}{'' if ok else ', NOT 3840x2160'})")
+    else:
+        line("Screenshot", "none found: gamescope's Super+S saves /tmp/gamescope_*.png at 3840x2160; post it in #evidence")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -789,6 +931,14 @@ def main(argv: list[str] | None = None) -> int:
     f.add_argument("--preset", default=PORTWATCH_PRESET)
     f.add_argument("--json", action="store_true")
     f.set_defaults(func=_cmd_conform)
+    r = sub.add_parser("form", help="the Lab report form's numbers from one play session")
+    r.add_argument("csv", help="MangoHud per-frame CSV of the session")
+    r.add_argument("--log", default="/tmp/vodka_amd_play.log", help="the game log (run-linux.sh --log)")
+    r.add_argument("--skip-secs", type=float, default=0.0, help="drop the first N seconds (loading, menus)")
+    r.add_argument("--frames-out", help="where to write the Lab frame-time log (default: portwatch-frames.csv beside the CSV)")
+    r.add_argument("--captures", help="a folder of engine captures (LARP_CAPTURE) to list")
+    r.add_argument("--exe-name", default=exe_default)
+    r.set_defaults(func=_cmd_form)
     a = p.parse_args(argv)
     return a.func(a)
 

@@ -15,7 +15,10 @@ Usage: scripts/run-linux.sh [options] [-- extra vodka.exe args]
   --gamescope         run inside a nested gamescope that renders at the game's
                       resolution and scales it to the display (LARP_GAMESCOPE=1),
                       e.g. --portwatch --gamescope for 4K on a smaller monitor
-  --hud               MangoHud overlay (Shift_R+F12 toggles MangoHud; F9 toggles in-engine overlay)
+  --hud               MangoHud overlay (Shift_R+F12 toggles MangoHud; F9 toggles in-engine overlay);
+                      Shift_L+F2 starts and stops a per-frame log in the cache's mangohud-logs/
+  --record            --hud with that log running from the start (PortWatch Lab reports:
+                      then portwatch_log.py form LOG.csv)
   --card-times        LARP_CARD_TIMES=1 (GPU zone timings)
   --log PATH          log file (default /tmp/vodka_amd_play.log)
   --check             readiness report (Proton, prefix, vkd3d-proton, GPU, FSR 4); does not launch
@@ -94,6 +97,7 @@ mode="run"
 res_mode=""
 hdr_flag=""
 hud_flag="${VODKA_HUD:-}"
+record_flag=""
 log_file="/tmp/vodka_amd_play.log"
 extra_args=()
 while [[ $# -gt 0 ]]; do
@@ -116,6 +120,7 @@ while [[ $# -gt 0 ]]; do
         --sdr) hdr_flag="0"; shift ;;
         --card-times) export LARP_CARD_TIMES=1; shift ;;
         --hud) hud_flag="1"; shift ;;
+        --record) hud_flag="1"; record_flag="1"; shift ;;
         --gamescope) export LARP_GAMESCOPE=1; shift ;;
         --log) log_file="${2:?--log requires a path}"; shift 2 ;;
         --check) mode="check"; shift ;;
@@ -519,11 +524,28 @@ fi
 
 export VKD3D_CONFIG="${VKD3D_CONFIG:-$vkd3d_cfg}${VKD3D_CONFIG_EXTRA:+,$VKD3D_CONFIG_EXTRA}"
 
+# Runtime data and cache folders
+data_root="${LARP_DATA_LINUX:-${XDG_DATA_HOME:-$HOME/.local/share}/vodka-linux-amd/data}"
+cache_root="${LARP_CACHE_LINUX:-${XDG_CACHE_HOME:-$HOME/.cache}/vodka-linux-amd}"
+
 # Optional MangoHud overlay (Vulkan layer): FPS, 1%/0.1% lows, frame times, GPU stats.
 if [[ "$hud_flag" == "1" ]]; then
     if [[ -f /usr/share/vulkan/implicit_layer.d/MangoHud.x86_64.json || -n "$(command -v mangohud)" ]]; then
         export MANGOHUD=1
-        export MANGOHUD_CONFIGFILE="${MANGOHUD_CONFIGFILE:-$root/config/mangohud.conf}"
+        if [[ -z "${MANGOHUD_CONFIGFILE:-}" ]]; then
+            # The preset, plus where its per-frame logs go (every frame, as
+            # the Lab's frame-time log needs). auto-bench brings its own.
+            mango_logs="$cache_root/mangohud-logs"
+            MANGOHUD_CONFIGFILE="$root/config/mangohud.conf"
+            if [[ "$mode" == "run" ]] && mkdir -p "$mango_logs" &&
+                { cat "$root/config/mangohud.conf"
+                  printf 'output_folder=%s\nlog_interval=0\ntoggle_logging=Shift_L+F2\n' "$mango_logs"
+                  [[ -n "$record_flag" ]] && printf 'autostart_log=1\n'
+                } > "$cache_root/mangohud.conf"; then
+                MANGOHUD_CONFIGFILE="$cache_root/mangohud.conf"
+            fi
+            export MANGOHUD_CONFIGFILE
+        fi
     else
         echo "warning: --hud requested but MangoHud is not installed" >&2
     fi
@@ -558,8 +580,6 @@ fi
 export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-$dll_overrides}"
 
 # Runtime data, cache, and upscaler/FG paths
-data_root="${LARP_DATA_LINUX:-${XDG_DATA_HOME:-$HOME/.local/share}/vodka-linux-amd/data}"
-cache_root="${LARP_CACHE_LINUX:-${XDG_CACHE_HOME:-$HOME/.cache}/vodka-linux-amd}"
 if [[ "$mode" == "run" ]]; then
     mkdir -p "$data_root/7952987A" "$cache_root/mesa-cache" "$cache_root/vkd3d-cache"
     # Seed crisp, sharp RadeonVI visual defaults on first launch (without locking F10 toggles).
@@ -1055,6 +1075,9 @@ if [[ "${LARP_GAMEMODE:-1}" != "0" ]] && command -v gamemoderun >/dev/null 2>&1 
     echo "    Tip: install 32-bit gamemode ('lib32-gamemode' on Arch, 'gamemode.i686' on Fedora) to silence 32-bit Wine LD_PRELOAD warnings."
 fi
 echo "    Log:         $log_file"
+if [[ "${MANGOHUD_CONFIGFILE:-}" == "$cache_root/mangohud.conf" ]]; then
+    echo "    MangoHud:    per-frame log $([[ -n "$record_flag" ]] && echo "running from the start" || echo "on Shift_L+F2") in $(tilde "$cache_root/mangohud-logs") (Lab form: ${LARP_PORTWATCH_CMD:-$root/scripts/portwatch_log.py} form LOG.csv)"
+fi
 
 {
     printf '%s\n' "$FSR4_LOG_HEADER"

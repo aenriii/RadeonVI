@@ -47,7 +47,7 @@ nix run github:Andbal23/RadeonVI#run -- --check
 nix build github:Andbal23/RadeonVI#radeonvi-engine   # vodka.exe + shader-replace/ only
 ```
 
-The package installs `radeonvi` (`scripts/run-linux.sh`), `radeonvi-launcher`, `radeonvi-get-runtimes`, `radeonvi-bench` and `radeonvi-verify-log`, plus a desktop entry. The store is read-only, so settings go in `~/.config/vodka-linux-amd/linux.env`. Runtimes you add (`fsr/`, `xess/`, `SDL3.dll`, `d3dcompiler_47.dll`) go in `VODKA_RUNTIME_DIR`, which defaults to `~/.local/share/vodka-linux-amd/runtime`. They take precedence over the packaged ones.
+The package installs `radeonvi` (`scripts/run-linux.sh`), `radeonvi-launcher`, `radeonvi-get-runtimes`, `radeonvi-bench`, `radeonvi-verify-log` and `radeonvi-portwatch` (`scripts/portwatch_log.py`), plus a desktop entry. It bundles MangoHud for `--hud`, `--record` and the bench's frame logs. The store is read-only, so settings go in `~/.config/vodka-linux-amd/linux.env`. Runtimes you add (`fsr/`, `xess/`, `SDL3.dll`, `d3dcompiler_47.dll`) go in `VODKA_RUNTIME_DIR`, which defaults to `~/.local/share/vodka-linux-amd/runtime`. They take precedence over the packaged ones.
 
 Proton is found in the usual Steam folders and in `STEAM_EXTRA_COMPAT_TOOLS_PATHS`. That covers GE-Proton installed through `programs.steam.extraCompatPackages = [ pkgs.proton-ge-bin ]`. GameMode's `gpuclockctl` is found beside `gamemoderun`, so the card's top power state also works on NixOS for members of the `gamemode` group. When the user can write `power_dpm_force_performance_level` directly, as `gpuPerf.enable` sets up, the launch needs neither GameMode nor pkexec.
 
@@ -253,6 +253,15 @@ python3 scripts/auto-bench.py --resolution 3440x1440 --sdr --mode quality --fg o
 # and scales it to the display (SDR; LARP_GAMESCOPE_OUTPUT=WxH sets the window)
 ./scripts/run-linux.sh --portwatch --gamescope
 python3 scripts/auto-bench.py --preset portwatch-rt --gamescope
+
+# A report at https://portwatch-vi.xyz/lab/#report from your own play:
+# --record keeps a per-frame MangoHud log from the start (or use --hud and
+# Shift_L+F2 to start and stop one in the world), in ~/.cache/vodka-linux-amd/mangohud-logs/
+./scripts/run-linux.sh --portwatch --gamescope --record
+# Then every number the form asks for, in its order, and portwatch-frames.csv
+# for its frame-time log (--skip-secs drops loading and menus)
+python3 scripts/portwatch_log.py form "$(ls -t ~/.cache/vodka-linux-amd/mangohud-logs/*[0-9].csv | head -1)" --skip-secs 60
+# (radeonvi-portwatch form ... from the Nix package)
 
 # Play 4K HDR10 (Wayland defaults to HDR10; pass --sdr on SDR monitors or set LARP_HDR=0 in linux.env)
 ./scripts/run-linux.sh --4k --hdr

@@ -35,6 +35,7 @@
   xz,
   zstd,
   git,
+  mangohud,
   engine,
   version,
   d3dcompiler_47,
@@ -45,6 +46,10 @@
   # AMD FidelityFX SDK 2.4.0 DLLs (MIT) as fsr/: FSR upscaling and frame
   # generation without running radeonvi-get-runtimes.
   withFidelityFX ? true,
+  # MangoHud for --hud and the per-frame logs behind PortWatch Lab frame-time
+  # logs (auto-bench --frames / --portwatch-evidence), its Vulkan layer found
+  # through XDG_DATA_DIRS.
+  withMangoHud ? true,
   # Defaults for the launch environment, baked into the wrappers (the
   # environment and linux.env still win), e.g. { LARP_HDR = "0"; }.
   extraEnv ? { },
@@ -52,25 +57,27 @@
 let
   fs = lib.fileset;
   python = python3.withPackages (ps: [ ps.pygobject3 ]);
-  runtimePath = lib.makeBinPath [
-    bash
-    coreutils
-    diffutils
-    findutils
-    gawk
-    gnugrep
-    gnused
-    util-linux
-    procps
-    pciutils
-    vulkan-tools
-    xrandr
-    curl
-    xz
-    zstd
-    git
-    python
-  ];
+  runtimePath =
+    lib.makeBinPath [
+      bash
+      coreutils
+      diffutils
+      findutils
+      gawk
+      gnugrep
+      gnused
+      util-linux
+      procps
+      pciutils
+      vulkan-tools
+      xrandr
+      curl
+      xz
+      zstd
+      git
+      python
+    ]
+    + lib.optionalString withMangoHud ":${lib.getBin mangohud}/bin";
   # Runtimes the user adds (fsr/, xess/, SDL3.dll, d3dcompiler_47.dll) go in a
   # folder of theirs; run-linux.sh falls back to the packaged ones beside
   # vodka.exe.
@@ -155,21 +162,24 @@ stdenvNoCC.mkDerivation (finalAttrs: {
   # the wrappers point at the patched scripts.
   postFixup = ''
     share=$out/share/radeonvi
-    common=(--prefix PATH : ${runtimePath} --run ${lib.escapeShellArg runtimeDir} ${
-      lib.escapeShellArgs (
-        lib.concatLists (
-          lib.mapAttrsToList (k: v: [
-            "--set-default"
-            k
-            (toString v)
-          ]) extraEnv
+    common=(--prefix PATH : ${runtimePath} --run ${lib.escapeShellArg runtimeDir} \
+      --set-default RADEONVI_VERSION ${lib.escapeShellArg version} \
+      --set-default LARP_PORTWATCH_CMD radeonvi-portwatch ${lib.optionalString withMangoHud "--prefix XDG_DATA_DIRS : ${mangohud}/share"} ${
+        lib.escapeShellArgs (
+          lib.concatLists (
+            lib.mapAttrsToList (k: v: [
+              "--set-default"
+              k
+              (toString v)
+            ]) extraEnv
+          )
         )
-      )
-    })
+      })
     makeShellWrapper "$share/scripts/run-linux.sh" $out/bin/radeonvi "''${common[@]}"
     makeShellWrapper "$share/scripts/get-runtimes-linux.sh" $out/bin/radeonvi-get-runtimes "''${common[@]}"
     makeShellWrapper "$share/scripts/auto-bench.py" $out/bin/radeonvi-bench "''${common[@]}"
     makeShellWrapper "$share/scripts/verify-log.sh" $out/bin/radeonvi-verify-log "''${common[@]}"
+    makeShellWrapper "$share/scripts/portwatch_log.py" $out/bin/radeonvi-portwatch "''${common[@]}"
     makeShellWrapper "$share/launcher/vodka_launcher.py" $out/bin/radeonvi-launcher \
       "''${common[@]}" "''${gappsWrapperArgs[@]}"
   '';
