@@ -37,9 +37,9 @@ See the [comparison and test notes](docs/ultrawide-amd.md) for the upstream proj
 The flake builds `vodka.exe` and both replacement shader packs from source. It uses clang-cl, lld-link, dxc and the MSVC CRT and Windows SDK from nixpkgs (`windows.sdk`). The flake accepts [Microsoft's license terms](https://visualstudio.microsoft.com/license-terms/mt644918/) for that SDK, the same terms `cargo-xwin` accepts in `linux/build.sh`. Review them before building.
 
 ```bash
-nix run github:aenriii/radeonvi            # the GTK4 launcher
-nix run github:aenriii/radeonvi#run -- --check
-nix build github:aenriii/radeonvi#radeonvi-engine   # vodka.exe + shader-replace/ only
+nix run github:Andbal23/RadeonVI            # the GTK4 launcher
+nix run github:Andbal23/RadeonVI#run -- --check
+nix build github:Andbal23/RadeonVI#radeonvi-engine   # vodka.exe + shader-replace/ only
 ```
 
 The package installs `radeonvi` (`scripts/run-linux.sh`), `radeonvi-launcher`, `radeonvi-get-runtimes`, `radeonvi-bench` and `radeonvi-verify-log`, plus a desktop entry. The store is read-only, so settings go in `~/.config/vodka-linux-amd/linux.env`. Downloaded runtimes (`fsr/`, `xess/`, `SDL3.dll`) go in `VODKA_RUNTIME_DIR`, which defaults to `~/.local/share/vodka-linux-amd/runtime`. Run `radeonvi-get-runtimes` to fetch FSR there.
@@ -48,7 +48,7 @@ The launch runs GE-Proton's Wine directly, outside Steam, which on NixOS needs `
 
 ```nix
 {
-  inputs.radeonvi.url = "github:aenriii/radeonvi";
+  inputs.radeonvi.url = "github:Andbal23/RadeonVI";
   # in a NixOS configuration:
   imports = [ inputs.radeonvi.nixosModules.default ];
   programs.radeonvi = {
